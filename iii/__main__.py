@@ -42,6 +42,17 @@ def live_output_command(path: tuple[str, ...], args: argparse.Namespace) -> bool
     return False
 
 
+# Lifecycle commands routed to a runtime host report the runtime's progress
+# (nodes and services coming up, what start is waiting for) while they run.
+ROUTED_PROGRESS_COMMANDS = {
+    ("system", "boot"),
+    ("system", "start"),
+    ("system", "stop"),
+    ("system", "restart"),
+    ("system", "shutdown"),
+}
+
+
 # Commands that stream their progress to the terminal while they run.
 PROGRESS_STREAM_COMMANDS = {
     ("deploy", "dev"),
@@ -303,6 +314,12 @@ def main(
                 mutating=spec.mutating,
                 stdout_stream=out,
                 stderr_stream=err,
+                progress=(
+                    err
+                    if options.output == "human"
+                    and tuple(path) in ROUTED_PROGRESS_COMMANDS
+                    else None
+                ),
             ),
         )
         if tuple(path) == ("config", "sync"):

@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
-from typing import Any, Mapping, Sequence
+import threading
+import time
+from typing import Any, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit
 
 from .result import CommandResult, Finding, NextAction, Outcome
@@ -52,6 +54,55 @@ records.sort(key=lambda item: item['path'])
 encoded = json.dumps(records, sort_keys=True, separators=(',', ':')).encode()
 print(json.dumps({'sha256': hashlib.sha256(encoded).hexdigest()}))
 """.strip()
+
+# Lifecycle commands (boot, start, stop, restart, shutdown) are single
+# blocking daemon calls on the runtime host and print their result only at
+# the end, which can take minutes. While one runs, the ground computer polls
+# the daemon's non-blocking readiness snapshot over a second connection and
+# reports each change, so the operator sees what the runtime is waiting for.
+PROGRESS_POLL_INTERVAL_SEC = 3.0
+PROGRESS_HEARTBEAT_SEC = 15.0
+PROGRESS_PROBE_TIMEOUT_SEC = 10.0
+
+_STATUS_PROBE_SCRIPT = r"""
+import json
+try:
+    from iii_drone_runtime.daemon.client import DaemonClient
+    client = DaemonClient()
+    if not client.socket_path.exists():
+        print(json.dumps({"daemon": "absent"}))
+    else:
+        print(json.dumps({"daemon": "up", "status": client.runtime_status()}))
+except Exception as exc:
+    print(json.dumps({"daemon": "error", "error": str(exc)}))
+""".strip()
+
+
+def _status_lines(status: Mapping[str, Any]) -> dict[str, str]:
+    """One readable state per node and service of a runtime snapshot."""
+    lines: dict[str, str] = {}
+    for name, state in sorted((status.get("managed_nodes") or {}).items()):
+        lines[name] = str(state)
+    for name, service in sorted((status.get("services") or {}).items()):
+        if service.get("ready"):
+            text = "ready"
+        elif service.get("alive"):
+            reason = service.get("reason")
+            text = f"running, not ready yet ({reason})" if reason else "running, not ready yet"
+        else:
+            text = "not running"
+        if service.get("exits"):
+            text += f", restarted {service['exits']}x"
+        lines[name] = text
+    return lines
+
+
+def _waiting_on(lines: Mapping[str, str]) -> list[str]:
+    return [
+        f"{name} ({state})"
+        for name, state in lines.items()
+        if not (state == "active" or state.startswith("ready"))
+    ]
 
 
 class RuntimeRoutingError(RuntimeError):
@@ -442,12 +493,24 @@ class RuntimeRoute:
         return forwarded
 
     def _execution_command(self, child_args: Sequence[str], *, tty: bool) -> list[str]:
+        return self._remote_command(shlex.join([REMOTE_CLI, *child_args]), tty=tty)
+
+    def _status_probe_command(self) -> list[str]:
+        runtime_source = f"{REMOTE_WORKSPACE}/src/III-Drone-Runtime"
+        return self._remote_command(
+            f"env PYTHONPATH={shlex.quote(runtime_source)}:\"${{PYTHONPATH:-}}\" "
+            + shlex.join(["python3", "-c", _STATUS_PROBE_SCRIPT]),
+            tty=False,
+        )
+
+    def _remote_command(self, program: str, *, tty: bool) -> list[str]:
+        """Run ``program`` (a shell command) in the runtime's environment."""
         if self.route == "container":
             setup_and_exec = (
                 f"source {shlex.quote(REMOTE_WORKSPACE + '/setup/setup_dev.bash')}; "
                 "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE; "
                 "export CLI_CONFIGURATION=dev III_SYSTEM_PROFILE=sim III_ENVIRONMENT_PROFILE=dev; "
-                f"exec {shlex.join([REMOTE_CLI, *child_args])}"
+                f"exec {program}"
             )
             return [
                 "docker",
@@ -484,7 +547,7 @@ class RuntimeRoute:
             "export CLI_CONFIGURATION=dev; "
             f"export III_SYSTEM_PROFILE={shlex.quote(self.target)}; "
             f"export III_ENVIRONMENT_PROFILE={shlex.quote(self.target)}; "
-            f"exec {shlex.join([REMOTE_CLI, *child_args])}"
+            f"exec {program}"
         )
         return [
             "ssh",
@@ -507,6 +570,7 @@ class RuntimeRoute:
         stdin_stream=None,
         extra_arguments: Sequence[str] = (),
         input_text: str | None = None,
+        progress: TextIO | None = None,
     ) -> CommandResult | int:
         child_args = [
             *self._command(argv, output=output, mutating=mutating),
@@ -524,12 +588,15 @@ class RuntimeRoute:
         # intentionally unbounded end to end; SSH keepalives still detect a
         # dead link. Captured commands are bounded so a wedged route fails.
         try:
-            completed = _run(
-                command,
-                capture_output=True,
-                timeout=self.timeouts.command_timeout,
+            run_kwargs = {
+                "capture_output": True,
+                "timeout": self.timeouts.command_timeout,
                 **({} if input_text is None else {"input": input_text}),
-            )
+            }
+            if progress is None:
+                completed = _run(command, **run_kwargs)
+            else:
+                completed = self._run_with_progress(command, argv, progress, run_kwargs)
         except subprocess.TimeoutExpired as exc:
             return self._timeout_result(argv, exc)
         if completed.stderr and stderr_stream is not None:
@@ -577,6 +644,100 @@ class RuntimeRoute:
             payload={**route_payload, "display": ""},
             terminal_reason="The selected runtime completed and its result was retained.",
         )
+
+    def _run_with_progress(
+        self,
+        command: Sequence[str],
+        argv: Sequence[str],
+        progress: TextIO,
+        run_kwargs: Mapping[str, Any],
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``command`` captured while reporting the runtime's progress."""
+        outcome: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                outcome["completed"] = _run(command, **run_kwargs)
+            except BaseException as exc:  # re-raised in the caller's thread
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        started = time.monotonic()
+        operation = " ".join(_strip_runtime_target(argv))
+
+        def say(text: str) -> None:
+            elapsed = time.monotonic() - started
+            progress.write(f"  [{elapsed:4.0f} s] {text}\n")
+            progress.flush()
+
+        progress.write(
+            f"Running iii {operation} on {self.target_host} ({self.target}); "
+            "progress follows.\n"
+        )
+        progress.flush()
+        thread.start()
+        previous: dict[str, str] = {}
+        daemon_state = ""
+        last_report = started
+        while True:
+            thread.join(PROGRESS_POLL_INTERVAL_SEC)
+            if not thread.is_alive():
+                break
+            snapshot = self._probe_status()
+            reported = False
+            state = snapshot.get("daemon", "error")
+            if state != "up":
+                if state != daemon_state:
+                    say(
+                        "system daemon not running yet"
+                        if state == "absent"
+                        else f"runtime status unavailable: {snapshot.get('error', 'no answer')}"
+                    )
+                    reported = True
+            else:
+                if daemon_state != "up":
+                    say("system daemon answering")
+                    reported = True
+                lines = _status_lines(snapshot.get("status") or {})
+                for name, text in lines.items():
+                    if previous.get(name) != text:
+                        say(f"{name}: {text}")
+                        reported = True
+                previous = lines
+            daemon_state = state
+            now = time.monotonic()
+            if reported:
+                last_report = now
+            elif now - last_report >= PROGRESS_HEARTBEAT_SEC:
+                waiting = _waiting_on(previous) if daemon_state == "up" else []
+                say(
+                    "still running; waiting on " + ", ".join(waiting)
+                    if waiting
+                    else "still running"
+                )
+                last_report = now
+        if "error" in outcome:
+            raise outcome["error"]
+        say("runtime command finished")
+        return outcome["completed"]
+
+    def _probe_status(self) -> dict[str, Any]:
+        try:
+            completed = _run(
+                self._status_probe_command(),
+                capture_output=True,
+                timeout=PROGRESS_PROBE_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            return {"daemon": "error", "error": "status probe timed out"}
+        for line in reversed((completed.stdout or "").splitlines()):
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+        return {"daemon": "error", "error": f"status probe exited with status {completed.returncode}"}
 
     def _timeout_result(
         self, argv: Sequence[str], exc: subprocess.TimeoutExpired

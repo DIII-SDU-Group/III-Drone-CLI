@@ -898,3 +898,138 @@ def argparse_namespace(**values):
     import argparse
 
     return argparse.Namespace(**values)
+
+
+def _lifecycle_run(calls, snapshots, *, command_seconds=0.3, code=0):
+    """Fake ssh: identity, then the lifecycle command, with status probes."""
+    import time
+
+    probe_answers = iter(snapshots)
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        remote = command[-1]
+        if "runtime_status" in remote:
+            try:
+                answer = next(probe_answers)
+            except StopIteration:
+                answer = snapshots[-1]
+            return _completed(command, stdout=json.dumps(answer) + "\n")
+        if len([c for c in calls if "runtime_status" not in c[0][-1]]) == 1:
+            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+        time.sleep(command_seconds)
+        return _completed(command, code=code, stdout="System start complete.\n")
+
+    return run
+
+
+def _snapshot(relay_ready, reason="no fresh pose yet"):
+    return {
+        "daemon": "up",
+        "status": {
+            "managed_nodes": {"tf": "active", "maneuver_controller": "active"},
+            "services": {
+                "opti_track_pose_relay": {
+                    "alive": True,
+                    "ready": relay_ready,
+                    "exits": 0,
+                    "reason": None if relay_ready else reason,
+                }
+            },
+        },
+    }
+
+
+def _start(environment, *extra):
+    stdout, stderr = _Output(), _Output()
+    code = main(
+        ["system", "start", "--confirm", "--non-interactive", *extra],
+        stdout=stdout,
+        stderr=stderr,
+        environment=environment,
+    )
+    return code, stdout.value, stderr.value
+
+
+def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+    )
+    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
+    monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
+    calls = []
+    snapshots = [{"daemon": "absent"}, _snapshot(False), _snapshot(False), _snapshot(True)]
+    monkeypatch.setattr(
+        runtime_routing.subprocess, "run", _lifecycle_run(calls, snapshots)
+    )
+    code, stdout, stderr = _start(environment)
+    assert code == 0, stdout + stderr
+    assert "Running iii system start on iii@pi.example (opti_track)" in stderr
+    assert "system daemon not running yet" in stderr
+    assert "system daemon answering" in stderr
+    assert "tf: active" in stderr
+    assert "opti_track_pose_relay: running, not ready yet (no fresh pose yet)" in stderr
+    assert "opti_track_pose_relay: ready" in stderr
+    assert "still running" in stderr
+    assert "runtime command finished" in stderr
+    # The command's own result is unchanged.
+    assert "System start complete." in stdout
+    assert "Runtime command completed" in stdout
+    probes = [c for c in calls if "runtime_status" in c[0][-1]]
+    assert probes and all(
+        kwargs["timeout"] == runtime_routing.PROGRESS_PROBE_TIMEOUT_SEC
+        for _command, kwargs in probes
+    )
+    assert all(c[0][:2] == ["ssh", "-T"] for c in probes)
+
+
+def test_routed_lifecycle_heartbeat_names_what_start_waits_for(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+    )
+    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
+    monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
+    calls = []
+    monkeypatch.setattr(
+        runtime_routing.subprocess,
+        "run",
+        _lifecycle_run(calls, [_snapshot(False)], command_seconds=0.3),
+    )
+    code, _stdout, stderr = _start(environment)
+    assert code == 0
+    assert (
+        "still running; waiting on opti_track_pose_relay "
+        "(running, not ready yet (no fresh pose yet))" in stderr
+    )
+
+
+def test_routed_lifecycle_json_output_does_not_poll(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+    )
+    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
+    calls = []
+    monkeypatch.setattr(
+        runtime_routing.subprocess, "run", _lifecycle_run(calls, [_snapshot(True)])
+    )
+    code, _stdout, stderr = _start(environment, "--json")
+    assert code == 0
+    assert not [c for c in calls if "runtime_status" in c[0][-1]]
+    assert "progress follows" not in stderr
+
+
+def test_routed_lifecycle_progress_survives_an_unreadable_probe(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+    )
+    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
+    calls = []
+    monkeypatch.setattr(
+        runtime_routing.subprocess,
+        "run",
+        _lifecycle_run(calls, [{"daemon": "error", "error": "socket refused"}], code=1),
+    )
+    code, stdout, stderr = _start(environment)
+    assert code == 30
+    assert "runtime status unavailable: socket refused" in stderr
+    assert "III_RUNTIME_ROUTE_FAILED" in stdout
