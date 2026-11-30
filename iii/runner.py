@@ -550,8 +550,14 @@ def invoke(
     environment: Mapping[str, str] | None = None,
     input_stream: TextIO | None = None,
     error_stream: TextIO | None = None,
+    live_output: bool = False,
 ) -> tuple[CommandResult, str]:
-    """Invoke a leaf through the universal contract and return diagnostics."""
+    """Invoke a leaf through the universal contract and return diagnostics.
+
+    ``live_output`` lets a streaming command (a followed log, a watched status)
+    write to the terminal as it runs instead of into the captured transcript,
+    which is shown only when the command ends.
+    """
 
     env = os.environ if environment is None else environment
     stdin = sys.stdin if input_stream is None else input_stream
@@ -736,10 +742,14 @@ def invoke(
         # without bypassing the universal parser or result contract.
         setattr(args, "_iii_environment", env)
         setattr(args, "_iii_operation_id", identifier)
-        with _capture_child_stdout(stdout_buffer), _prompt_policy(
-            options.non_interactive
-        ), redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
-            returned = args.func(args)
+        if live_output:
+            with _prompt_policy(options.non_interactive):
+                returned = args.func(args)
+        else:
+            with _capture_child_stdout(stdout_buffer), _prompt_policy(
+                options.non_interactive
+            ), redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+                returned = args.func(args)
     except SystemExit as exc:
         if isinstance(exc.code, int):
             exit_status = exc.code

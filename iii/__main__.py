@@ -26,6 +26,33 @@ from .runner import (
 )
 
 
+def live_output_command(path: tuple[str, ...], args: argparse.Namespace) -> bool:
+    """Commands whose output is the stream itself: logs and watched status.
+
+    They write straight to the terminal (the system tmux panes run them);
+    capturing their output would show nothing until they end, which a
+    followed log never does.
+    """
+    if path == ("system", "logs"):
+        return True
+    if path == ("system", "status"):
+        return bool(getattr(args, "watch", False))
+    if path in {("system", "daemon", "logs"), ("api", "logs")}:
+        return bool(getattr(args, "follow", False))
+    return False
+
+
+# Commands that stream their progress to the terminal while they run.
+PROGRESS_STREAM_COMMANDS = {
+    ("deploy", "dev"),
+    ("deploy", "missions"),
+    ("opti-track", "calibrate"),
+    ("gc", "start"),
+    ("gc", "restart"),
+    ("gc", "stop"),
+}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = ResultArgumentParser(prog="iii")
     add_universal_help(parser)
@@ -50,6 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     import_module("iii.config_sync").initialize(parser_config_sync)
 
+    parser_opti_track = subparsers.add_parser(
+        "opti-track", help="OptiTrack lab tools (opti_track profile)"
+    )
+    import_module("iii.opti_track").initialize(parser_opti_track)
+
     deploy = import_module("iii.deploy")
     parser_deploy = subparsers.add_parser(
         "deploy", help="Commands for deploying parts of the system"
@@ -73,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
         "qgc", help="Manage the pinned host QGroundControl user service"
     )
     qgc.initialize(parser_qgc)
+
+    parser_gc = subparsers.add_parser(
+        "gc", help="Start, stop, and inspect the ground-control GUI"
+    )
+    import_module("iii.gc").initialize(parser_gc)
 
     api = import_module("iii.api")
     parser_api = subparsers.add_parser(
@@ -232,9 +269,8 @@ def main(
         if getattr(args, "profile", None) is None:
             args.profile = route.target
 
-        interactive = tuple(path) == ("system", "attach") or (
-            tuple(path) == ("api", "logs") and bool(getattr(args, "follow", False))
-        )
+        live = options.output == "human" and live_output_command(tuple(path), args)
+        interactive = tuple(path) == ("system", "attach") or live
         if interactive:
             tty = bool(getattr(input_stream, "isatty", lambda: False)())
             return route.execute(
@@ -242,7 +278,7 @@ def main(
                 output=options.output,
                 mutating=spec.mutating,
                 tty=tty,
-                stream=tuple(path) == ("api", "logs"),
+                stream=live,
                 stdout_stream=out,
                 stderr_stream=err,
                 stdin_stream=input_stream,
@@ -293,7 +329,7 @@ def main(
         args,
         "_iii_progress_stream",
         err
-        if options.output == "human" and spec.path in {("deploy", "dev"), ("deploy", "missions")}
+        if options.output == "human" and spec.path in PROGRESS_STREAM_COMMANDS
         else None,
     )
     result, diagnostics = invoke(
@@ -304,6 +340,7 @@ def main(
         environment=invoke_environment,
         input_stream=input_stream,
         error_stream=err,
+        live_output=options.output == "human" and live_output_command(tuple(spec.path), args),
     )
     return render(
         result, output=options.output, stdout=out, stderr=err, diagnostics=diagnostics
