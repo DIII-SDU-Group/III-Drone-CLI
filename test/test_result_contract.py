@@ -11,7 +11,7 @@ import pytest
 
 from iii.__main__ import build_parser, main
 from iii.operation import OperationError, OperationStore, create_plan
-from iii.result import CommandResult, NextAction, Outcome
+from iii.result import CommandResult, Finding, NextAction, Outcome
 from iii.runner import (
     CommandSpec,
     REQUIRED_COMMAND_FAMILIES,
@@ -431,3 +431,29 @@ def test_symbolic_link_state_file_is_rejected(tmp_path):
     (operation / "state.json").symlink_to(target)
     with pytest.raises(OperationError, match="symbolic-link"):
         OperationStore(tmp_path).load_state("iii-linked-state")
+
+
+def test_human_output_ends_with_one_clear_status_line():
+    failed = _result(
+        Outcome.FAILED,
+        findings=(Finding("III_X_MISSING", "the thing is missing"),),
+        target="iii.local",
+        profile="opti_track",
+    )
+    lines = failed.render_human().splitlines()
+    assert lines[-1] == "Result: FAILED \u2014 iii test on iii.local (opti_track) \u00b7 exit 30"
+    assert "  - the thing is missing [III_X_MISSING]" in lines
+    assert "Problems:" in lines
+    nested = failed.render_human(status_line=False)
+    assert "Result:" not in nested
+
+
+def test_success_drops_a_bare_help_pointer():
+    human = _result().render_human()
+    assert "--help" not in human
+    assert human.splitlines()[-1] == "Result: OK \u2014 iii test"
+
+
+def test_status_line_colour_only_when_asked():
+    assert "\033[" not in _result().status_line()
+    assert _result().status_line(color=True).startswith("\033[1;32mResult: OK")

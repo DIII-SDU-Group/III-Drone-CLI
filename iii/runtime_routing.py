@@ -13,7 +13,7 @@ import time
 from typing import Any, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit
 
-from .result import CommandResult, Finding, NextAction, Outcome
+from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outcome
 
 
 TARGETS = ("sim", "hil", "real", "opti_track")
@@ -78,6 +78,21 @@ except Exception as exc:
 """.strip()
 
 
+def _operator_stderr(text: str) -> str:
+    """Remote stderr without shell noise that says nothing about the command.
+
+    The ground computer forwards its locale over SSH; a runtime host without
+    that locale makes every login shell warn about it. The raw stream stays in
+    the retained result.
+    """
+    kept = [
+        line
+        for line in text.splitlines(keepends=True)
+        if "warning: setlocale:" not in line
+    ]
+    return "".join(kept)
+
+
 def _status_lines(status: Mapping[str, Any]) -> dict[str, str]:
     """One readable state per node and service of a runtime snapshot."""
     lines: dict[str, str] = {}
@@ -99,10 +114,46 @@ def _status_lines(status: Mapping[str, Any]) -> dict[str, str]:
 
 def _waiting_on(lines: Mapping[str, str]) -> list[str]:
     return [
-        f"{name} ({state})"
+        f"{name}: {state}"
         for name, state in lines.items()
         if not (state == "active" or state.startswith("ready"))
     ]
+
+
+_PROGRESS_ACTIONS = {
+    ("system", "boot"): "boot the runtime",
+    ("system", "start"): "start the runtime",
+    ("system", "stop"): "stop the runtime",
+    ("system", "restart"): "restart the runtime",
+    ("system", "shutdown"): "shut the runtime down",
+}
+
+
+def _change_report(
+    previous: Mapping[str, str], current: Mapping[str, str], nodes: Mapping[str, Any]
+) -> list[str]:
+    """Lines describing what changed since the last snapshot.
+
+    Managed nodes that changed state are grouped into one line per state,
+    with a count of active nodes; services get one line each, with the reason
+    when one is not ready.
+    """
+    reports: list[str] = []
+    changed_nodes: dict[str, list[str]] = {}
+    for name in nodes:
+        if previous.get(name) != current.get(name):
+            changed_nodes.setdefault(current[name], []).append(name)
+    if changed_nodes:
+        active = sum(1 for name in nodes if current.get(name) == "active")
+        for state, names in sorted(changed_nodes.items()):
+            reports.append(
+                f"nodes {state}: {', '.join(sorted(names))} "
+                f"({active} of {len(nodes)} active)"
+            )
+    for name, text in current.items():
+        if name not in nodes and previous.get(name) != text:
+            reports.append(f"{name}: {text}")
+    return reports
 
 
 class RuntimeRoutingError(RuntimeError):
@@ -510,6 +561,7 @@ class RuntimeRoute:
                 f"source {shlex.quote(REMOTE_WORKSPACE + '/setup/setup_dev.bash')}; "
                 "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE; "
                 "export CLI_CONFIGURATION=dev III_SYSTEM_PROFILE=sim III_ENVIRONMENT_PROFILE=dev; "
+                f"export {NESTED_OUTPUT_ENV}=1; "
                 f"exec {program}"
             )
             return [
@@ -547,6 +599,7 @@ class RuntimeRoute:
             "export CLI_CONFIGURATION=dev; "
             f"export III_SYSTEM_PROFILE={shlex.quote(self.target)}; "
             f"export III_ENVIRONMENT_PROFILE={shlex.quote(self.target)}; "
+            f"export {NESTED_OUTPUT_ENV}=1; "
             f"exec {program}"
         )
         return [
@@ -600,9 +653,15 @@ class RuntimeRoute:
         except subprocess.TimeoutExpired as exc:
             return self._timeout_result(argv, exc)
         if completed.stderr and stderr_stream is not None:
-            stderr_stream.write(completed.stderr)
-        if output == "human" and completed.stdout and stdout_stream is not None:
-            stdout_stream.write(completed.stdout)
+            shown = completed.stderr if output == "json" else _operator_stderr(completed.stderr)
+            if shown:
+                stderr_stream.write(shown)
+        # The runtime host's own output is the result's display: the caller
+        # captures this process's stdout while the command runs, so writing it
+        # here would be swallowed (routed failures then showed only an exit
+        # status).
+        remote_output = output == "human" and bool((completed.stdout or "").strip())
+        display = completed.stdout.rstrip() if remote_output else ""
         remote_result: dict[str, Any] | None = None
         if output == "json" and completed.stdout:
             try:
@@ -619,30 +678,63 @@ class RuntimeRoute:
         }
         if remote_result is not None:
             route_payload["runtime_result"] = remote_result
+        command = "iii " + " ".join(_strip_runtime_target(argv))
+        where = f"{self.target_host} ({self.target})"
         if completed.returncode:
-            message = f"runtime command exited with status {completed.returncode}"
+            if remote_output:
+                message = (
+                    f"the command failed on {self.target_host} with exit status "
+                    f"{completed.returncode}; its output is shown above"
+                )
+            else:
+                detail = _operator_stderr(completed.stderr or "").strip().splitlines()
+                message = (
+                    f"the command failed on {self.target_host} with exit status "
+                    f"{completed.returncode}"
+                    + (f": {' / '.join(detail[-3:])}" if detail else " and printed nothing")
+                )
             return CommandResult(
-                command="iii " + " ".join(argv),
+                command=command,
                 outcome=Outcome.FAILED,
-                summary="The selected runtime command failed.",
+                summary=f"{command} failed on {where}.",
                 code="III_RUNTIME_ROUTE_FAILED",
                 target=self.target_host,
                 profile=self.target,
                 findings=(Finding("III_RUNTIME_ROUTE_FAILED", message),),
                 payload_schema="iii.runtime-route-result/v1",
-                payload={**route_payload, "display": ""},
-                terminal_reason="The routed runtime command failed and its exit status and streams were retained.",
+                payload={**route_payload, "display": display},
+                show_summary=not remote_output,
+                # With the runtime host's output on screen, its own findings
+                # and next steps explain the failure.
+                next_actions=() if remote_output else (
+                    NextAction(
+                        (
+                            "iii",
+                            "--runtime-target",
+                            self.target,
+                            "--host",
+                            self.endpoint,
+                            "system",
+                            "status",
+                        ),
+                        "See what the runtime on the aircraft is doing before retrying.",
+                        target=self.target_host,
+                        profile=self.target,
+                    ),
+                ),
+                terminal_reason="The command failed on the runtime host; its exit status and output were retained.",
             )
         return CommandResult(
-            command="iii " + " ".join(argv),
+            command=command,
             outcome=Outcome.SUCCESS,
-            summary=f"Runtime command completed on target {self.target_host} ({self.target}).",
+            summary=f"{command} completed on {where}.",
             code="III_RUNTIME_ROUTE_COMPLETED",
             target=self.target_host,
             profile=self.target,
             payload_schema="iii.runtime-route-result/v1",
-            payload={**route_payload, "display": ""},
-            terminal_reason="The selected runtime completed and its result was retained.",
+            payload={**route_payload, "display": display},
+            show_summary=not remote_output,
+            terminal_reason="The command completed on the runtime host.",
         )
 
     def _run_with_progress(
@@ -670,10 +762,8 @@ class RuntimeRoute:
             progress.write(f"  [{elapsed:4.0f} s] {text}\n")
             progress.flush()
 
-        progress.write(
-            f"Running iii {operation} on {self.target_host} ({self.target}); "
-            "progress follows.\n"
-        )
+        action = _PROGRESS_ACTIONS.get(tuple(operation.split()[:2]), operation)
+        progress.write(f"Waiting for {self.target_host} ({self.target}) to {action}:\n")
         progress.flush()
         thread.start()
         previous: dict[str, str] = {}
@@ -698,11 +788,12 @@ class RuntimeRoute:
                 if daemon_state != "up":
                     say("system daemon answering")
                     reported = True
-                lines = _status_lines(snapshot.get("status") or {})
-                for name, text in lines.items():
-                    if previous.get(name) != text:
-                        say(f"{name}: {text}")
-                        reported = True
+                status = snapshot.get("status") or {}
+                nodes = status.get("managed_nodes") or {}
+                lines = _status_lines(status)
+                for text in _change_report(previous, lines, nodes):
+                    say(text)
+                    reported = True
                 previous = lines
             daemon_state = state
             now = time.monotonic()
@@ -710,15 +801,16 @@ class RuntimeRoute:
                 last_report = now
             elif now - last_report >= PROGRESS_HEARTBEAT_SEC:
                 waiting = _waiting_on(previous) if daemon_state == "up" else []
-                say(
-                    "still running; waiting on " + ", ".join(waiting)
-                    if waiting
-                    else "still running"
-                )
+                if waiting:
+                    say("still waiting on " + "; ".join(waiting))
+                elif daemon_state == "up" and previous:
+                    say("all nodes and services ready; waiting for the command to return")
+                else:
+                    say("still working")
                 last_report = now
         if "error" in outcome:
             raise outcome["error"]
-        say("runtime command finished")
+        say("finished")
         return outcome["completed"]
 
     def _probe_status(self) -> dict[str, Any]:

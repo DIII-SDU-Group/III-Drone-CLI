@@ -22,7 +22,14 @@ from .operation import (
     default_state_root,
     operation_id as new_operation_id,
 )
-from .result import CommandResult, Finding, NextAction, Outcome, internal_error_result
+from .result import (
+    NESTED_OUTPUT_ENV,
+    CommandResult,
+    Finding,
+    NextAction,
+    Outcome,
+    internal_error_result,
+)
 
 SUPPORTED_CONFIGURATIONS = {"host", "container", "remote", "dev"}
 REQUIRED_COMMAND_FAMILIES = {
@@ -669,9 +676,10 @@ def invoke(
                         ),
                         "",
                     )
-                prompt_stream.write(
-                    f"Apply operation {identifier} for {spec.identity}? [y/N] "
-                )
+                where = f" on {target}" if target else ""
+                if profile and profile != target:
+                    where += f" ({profile})"
+                prompt_stream.write(f"Run {spec.identity}{where}? [y/N] ")
                 prompt_stream.flush()
                 answer = stdin.readline().strip().lower()
                 if answer not in {"y", "yes"}:
@@ -867,7 +875,8 @@ def invoke(
                 else (
                     Finding(
                         f"III_{code_stem}_FAILED",
-                        f"legacy handler exited with status {exit_status}",
+                        f"the command exited with status {exit_status}"
+                        + ("; its output is shown above" if stdout_buffer.getvalue().strip() else ""),
                     ),
                 )
             ),
@@ -939,7 +948,17 @@ def render(
         stderr.write(diagnostics)
         if not diagnostics.endswith("\n"):
             stderr.write("\n")
-    stdout.write(result.render_json() if output == "json" else result.render_human())
+    if output == "json":
+        stdout.write(result.render_json())
+    else:
+        color = (
+            bool(getattr(stdout, "isatty", lambda: False)())
+            and "NO_COLOR" not in os.environ
+        )
+        # A command routed from a ground computer runs nested here; the ground
+        # computer's own status line ends the output.
+        nested = os.environ.get(NESTED_OUTPUT_ENV) == "1"
+        stdout.write(result.render_human(color=color, status_line=not nested))
     stdout.write("\n")
     stdout.flush()
     return result.exit_code

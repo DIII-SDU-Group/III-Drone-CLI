@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import pytest
 
 from iii.__main__ import main
@@ -557,7 +558,9 @@ def test_routed_human_stdout_and_stderr_reach_caller_streams(monkeypatch, tmp_pa
         == 0
     )
     assert "runtime status line" in stdout.value
-    assert "Runtime command completed" in stdout.value
+    assert "Result: OK \u2014 iii system status on iii@pi.example (hil)" in stdout.value
+    # The runtime host's output is the summary; it is not repeated.
+    assert "completed on" not in stdout.value
     assert stderr.value == "runtime diagnostic\n"
 
 
@@ -964,17 +967,18 @@ def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path
     )
     code, stdout, stderr = _start(environment)
     assert code == 0, stdout + stderr
-    assert "Running iii system start on iii@pi.example (opti_track)" in stderr
+    assert "Waiting for iii@pi.example (opti_track) to start the runtime:" in stderr
+    assert "progress follows" not in stderr
     assert "system daemon not running yet" in stderr
     assert "system daemon answering" in stderr
-    assert "tf: active" in stderr
+    assert "nodes active: maneuver_controller, tf (2 of 2 active)" in stderr
     assert "opti_track_pose_relay: running, not ready yet (no fresh pose yet)" in stderr
     assert "opti_track_pose_relay: ready" in stderr
-    assert "still running" in stderr
-    assert "runtime command finished" in stderr
+    assert "all nodes and services ready; waiting for the command to return" in stderr
+    assert "] finished" in stderr
     # The command's own result is unchanged.
     assert "System start complete." in stdout
-    assert "Runtime command completed" in stdout
+    assert stdout.rstrip().splitlines()[-1].startswith("Result: OK \u2014 iii system start")
     probes = [c for c in calls if "runtime_status" in c[0][-1]]
     assert probes and all(
         kwargs["timeout"] == runtime_routing.PROGRESS_PROBE_TIMEOUT_SEC
@@ -998,8 +1002,8 @@ def test_routed_lifecycle_heartbeat_names_what_start_waits_for(monkeypatch, tmp_
     code, _stdout, stderr = _start(environment)
     assert code == 0
     assert (
-        "still running; waiting on opti_track_pose_relay "
-        "(running, not ready yet (no fresh pose yet))" in stderr
+        "still waiting on opti_track_pose_relay: "
+        "running, not ready yet (no fresh pose yet)" in stderr
     )
 
 
@@ -1015,7 +1019,7 @@ def test_routed_lifecycle_json_output_does_not_poll(monkeypatch, tmp_path):
     code, _stdout, stderr = _start(environment, "--json")
     assert code == 0
     assert not [c for c in calls if "runtime_status" in c[0][-1]]
-    assert "progress follows" not in stderr
+    assert "Waiting for" not in stderr
 
 
 def test_routed_lifecycle_progress_survives_an_unreadable_probe(monkeypatch, tmp_path):
@@ -1033,3 +1037,95 @@ def test_routed_lifecycle_progress_survives_an_unreadable_probe(monkeypatch, tmp
     assert code == 30
     assert "runtime status unavailable: socket refused" in stderr
     assert "III_RUNTIME_ROUTE_FAILED" in stdout
+    assert stdout.rstrip().splitlines()[-1].startswith("Result: FAILED \u2014 iii system start")
+
+
+def test_routed_failure_without_output_names_the_reason_and_next_step(
+    monkeypatch, tmp_path
+):
+    _root, environment = _native_install(
+        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+    )
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if len(calls) == 1:
+            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+        return _completed(
+            command,
+            code=30,
+            stderr=(
+                "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n"
+                "System is not booted.\n"
+            ),
+        )
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    stdout, stderr = _Output(), _Output()
+    assert main(["system", "status"], stdout=stdout, stderr=stderr, environment=environment) == 30
+    assert "setlocale" not in stderr.value
+    assert "System is not booted." in stderr.value
+    assert "iii system status failed on iii@pi.example (hil)." in stdout.value
+    assert (
+        "the command failed on iii@pi.example with exit status 30: System is not booted."
+        in stdout.value
+    )
+    assert "iii --runtime-target hil --host pi.example system status" in stdout.value
+    assert stdout.value.rstrip().splitlines()[-1] == (
+        "Result: FAILED \u2014 iii system status on iii@pi.example (hil) \u00b7 exit 30"
+    )
+
+
+def test_routed_command_marks_the_remote_output_as_nested(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+    )
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if len(calls) == 1:
+            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+        return _completed(command, stdout="ok\n")
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    assert main(["system", "status"], stdout=_Output(), stderr=_Output(), environment=environment) == 0
+    assert "export III_CLI_NESTED_OUTPUT=1;" in calls[-1][0][-1]
+
+
+def test_routed_output_reaches_a_real_terminal(tmp_path):
+    """Regression: the runtime host's output was written into the stdout
+    capture around the command and lost, so on a real terminal a routed
+    failure showed only its exit status. Runs the CLI as its own process so
+    stdout is a real file descriptor."""
+    _root, environment = _native_install(
+        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+    )
+    script = tmp_path / "routed.py"
+    script.write_text(
+        "import json, subprocess, sys\n"
+        "from iii import runtime_routing\n"
+        "from iii.__main__ import main\n"
+        "calls = []\n"
+        "def run(command, **kwargs):\n"
+        "    calls.append(command)\n"
+        "    if len(calls) == 1:\n"
+        f"        return subprocess.CompletedProcess(command, 0, json.dumps({{'sha256': {EXPECTED_HASH!r}}}), '')\n"
+        "    return subprocess.CompletedProcess(command, 30, "
+        "'iii system start failed.\\n\\nSystem is not booted.\\n', '')\n"
+        "runtime_routing.subprocess.run = run\n"
+        "sys.exit(main(['system', 'status']))\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, **environment, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 30, completed.stderr
+    assert "System is not booted." in completed.stdout
+    assert completed.stdout.rstrip().splitlines()[-1].startswith("Result: FAILED")
