@@ -230,3 +230,29 @@ def test_terminal_progress_updates_in_place_and_estimates_only_when_settled():
     progress.line("done")
     assert "estimating" in early and "2 s left" in later
     assert stream.getvalue().count("\r") >= 3 and stream.getvalue().endswith("done\n")
+
+
+def _vehicle(monkeypatch, clock):
+    from iii import runtime_api_client
+
+    monkeypatch.setattr(
+        runtime_api_client.RuntimeApiClient, "vehicle_status",
+        lambda self: {"latest": {"command_transport": {"px4_clock": clock}}},
+    )
+
+
+def test_list_notes_an_unsynchronized_px4_clock(monkeypatch, tmp_path):
+    monkeypatch.setattr(px4_log, "fetch_entries", lambda args: list(ENTRIES))
+    _vehicle(monkeypatch, {"enabled": True, "source": "unsynchronized",
+                           "detail": "PX4 is 17 h 20 min behind of UTC; the onboard clock is not a UTC source yet"})
+    human = px4_log.list_logs(_args(tmp_path, command="list")).render_human()
+    assert "Notes:" in human and "17 h 20 min behind" in human
+    assert "[III_PX4_CLOCK_UNSYNCHRONIZED]" in human
+
+
+def test_list_is_quiet_when_px4_keeps_utc_or_the_api_is_older(monkeypatch, tmp_path):
+    monkeypatch.setattr(px4_log, "fetch_entries", lambda args: list(ENTRIES))
+    _vehicle(monkeypatch, {"enabled": True, "source": "in sync", "detail": "PX4 is 0.2 s ahead of UTC"})
+    assert "Notes:" not in px4_log.list_logs(_args(tmp_path, command="list")).render_human()
+    _vehicle(monkeypatch, None)
+    assert "Notes:" not in px4_log.list_logs(_args(tmp_path, command="list")).render_human()

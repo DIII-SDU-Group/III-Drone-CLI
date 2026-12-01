@@ -32,6 +32,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence, TextIO
 
 from . import vehicle_gate
+from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -415,6 +416,28 @@ def _result(outcome: Outcome, code: str, summary: str, *, args: argparse.Namespa
     )
 
 
+def px4_clock_note(args: argparse.Namespace) -> Finding | None:
+    """A note when PX4's clock is not on UTC, from the Runtime API's clock keeper.
+
+    Log dates are PX4's clock. Without GPS the Runtime API keeps it on UTC
+    (iii_drone_runtime.api.px4_clock); an older API reports nothing here.
+    """
+    port = os.environ.get("III_RUNTIME_API_PORT", "8765")
+    try:
+        vehicle = RuntimeApiClient(base_url=f"http://{args.host}:{port}", timeout_seconds=4.0).vehicle_status()
+    except (RuntimeApiError, OSError, ValueError):
+        return None
+    latest = vehicle.get("latest") if isinstance(vehicle, dict) else None
+    clock = ((latest or {}).get("command_transport") or {}).get("px4_clock")
+    if not isinstance(clock, dict) or not clock.get("enabled") or clock.get("source") != "unsynchronized":
+        return None
+    return Finding(
+        "III_PX4_CLOCK_UNSYNCHRONIZED",
+        f"{clock.get('detail')}: dates of logs recorded since PX4 lost its time are off by as much",
+        severity="info",
+    )
+
+
 def _destination(args: argparse.Namespace) -> Path | None:
     if args.dest:
         return Path(args.dest).expanduser().resolve()
@@ -476,8 +499,10 @@ def list_logs(args: argparse.Namespace) -> CommandResult:
         )
         actions.append(NextAction(("iii", "px4", "log", "pull", "--host", args.host),
                                   "Pull every log that is not on this computer yet."))
+    note = px4_clock_note(args)
     return _result(
         Outcome.SUCCESS, "III_PX4_LOG_LIST", summary, args=args, display=display,
+        findings=(note,) if note else (),
         next_actions=actions, terminal="Every log on PX4 is already on this computer.",
         payload={
             "destination": str(destination) if destination else None,
