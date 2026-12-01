@@ -58,6 +58,7 @@ PROGRESS_STREAM_COMMANDS = {
     ("deploy", "dev"),
     ("deploy", "missions"),
     ("opti-track", "calibrate"),
+    ("px4", "log", "pull"),
     ("gc", "start"),
     ("gc", "restart"),
     ("gc", "stop"),
