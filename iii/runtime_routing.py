@@ -861,22 +861,21 @@ class RuntimeRoute:
         )
 
 
+def _routing_option(name: str) -> bool:
+    """--runtime-target or --host, also abbreviated as argparse accepts them."""
+    return (len(name) >= len("--run") and "--runtime-target".startswith(name)) or (
+        len(name) >= len("--ho") and "--host".startswith(name)
+    )
+
+
 def _strip_runtime_target(argv: Sequence[str]) -> list[str]:
     result: list[str] = []
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token == "--runtime-target":
-            index += 2
-            continue
-        if token.startswith("--runtime-target="):
-            index += 1
-            continue
-        if token == "--host":
-            index += 2
-            continue
-        if token.startswith("--host="):
-            index += 1
+        name, separator, _value = token.partition("=")
+        if token.startswith("--") and _routing_option(name):
+            index += 1 if separator else 2
             continue
         result.append(token)
         index += 1

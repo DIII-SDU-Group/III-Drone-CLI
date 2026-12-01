@@ -40,7 +40,8 @@ def test_list_and_show_use_runtime_commands_and_never_emit_absolute_paths(monkey
     monkeypatch.setattr(mission, "_client", lambda: client)
     listed = mission.list_entries(Namespace(all=True))
     assert listed.outcome is Outcome.SUCCESS
-    assert client.calls == [(mission.LIST_COMMAND, {"all": True})]
+    # list also asks for the status, to mark the selected mission.
+    assert client.calls == [(mission.LIST_COMMAND, {"all": True}), (mission.STATUS_COMMAND, {})]
     assert "unavailable: incompatible" in listed.payload["display"]
     assert "/home/" not in str(listed.payload)
 
@@ -165,7 +166,8 @@ def test_parser_routes_read_only_and_retains_selection_before_mutation(monkeypat
     assert main(["mission", "list", "--all", "--json"], stdout=stdout, stderr=StringIO()) == 0
     payload = json.loads(stdout.getvalue())
     assert payload["code"] == "III_MISSION_CATALOG_LIST"
-    assert client.calls == [(mission.LIST_COMMAND, {"all": True})]
+    # list also asks for the status, to mark the selected mission.
+    assert client.calls == [(mission.LIST_COMMAND, {"all": True}), (mission.STATUS_COMMAND, {})]
 
     monkeypatch.setenv("III_OPERATION_STATE_DIR", str(tmp_path / "operations"))
     client.calls.clear()
@@ -207,3 +209,84 @@ def test_parser_routes_read_only_and_retains_selection_before_mutation(monkeypat
     assert client.calls == [
         (mission.SELECT_COMMAND, {"default": False, "catalog_id": "inspection-production"})
     ]
+
+
+class RoutingClient:
+    """Answers each mission command with its own response."""
+
+    def __init__(self, responses):
+        self.responses = responses
+
+    def command(self, command_id, parameters):
+        return self.responses[command_id]
+
+
+def _opti_track_catalog():
+    return {
+        "active_profile": "opti_track",
+        "profiles": {"opti_track": {"default_entry_id": "opti-track-hover"}},
+        "entries": [
+            {"id": "opti-track-cycle", "classification": "experimental", "available": True},
+            {"id": "opti-track-hover", "classification": "production", "available": True},
+            {"id": "opti-track-mode-loop", "classification": "experimental", "available": True},
+        ],
+    }
+
+
+def _status(catalog_id):
+    return {"accepted": True, "result": {"status": {
+        "active_spec_id": catalog_id,
+        "specification": {"catalog_id": catalog_id, "default_catalog_id": "opti-track-hover"},
+    }}}
+
+
+def test_list_marks_the_selected_and_the_default_mission_in_aligned_columns(monkeypatch):
+    monkeypatch.setattr(mission, "_client", lambda: RoutingClient({
+        mission.LIST_COMMAND: {"accepted": True, "result": {"catalog": _opti_track_catalog()}},
+        mission.STATUS_COMMAND: _status("opti-track-cycle"),
+    }))
+    listed = mission.list_entries(Namespace(all=False))
+    lines = listed.payload["display"].splitlines()
+    table = lines[:4]
+    assert table[0].split() == ["CATALOG", "ID", "CLASS", "AVAILABILITY"]
+    # Columns start at the same offset on every row.
+    for column in ("CLASS", "AVAILABILITY"):
+        offset = table[0].index(column)
+        assert all(row[offset - 2:offset] == "  " and row[offset] != " " for row in table[1:])
+    assert table[1].startswith("*") and "opti-track-cycle" in table[1] and table[1].endswith("selected")
+    assert table[2].endswith("profile default") and not table[2].startswith("*")
+    assert listed.summary == "3 missions for profile opti_track; selected: opti-track-cycle."
+    assert listed.payload["selected"] == "opti-track-cycle"
+    assert listed.payload["default"] == "opti-track-hover"
+    assert "iii mission select <CATALOG ID>" in listed.payload["display"]
+
+
+def test_list_says_when_the_selected_mission_is_the_default(monkeypatch):
+    monkeypatch.setattr(mission, "_client", lambda: RoutingClient({
+        mission.LIST_COMMAND: {"accepted": True, "result": {"catalog": _opti_track_catalog()}},
+        mission.STATUS_COMMAND: _status("opti-track-hover"),
+    }))
+    listed = mission.list_entries(Namespace(all=False))
+    assert listed.summary.endswith("selected: opti-track-hover (the profile default).")
+    row = [line for line in listed.payload["display"].splitlines() if "opti-track-hover" in line][0]
+    assert row.startswith("*") and row.endswith("selected, profile default")
+
+
+def test_list_still_lists_when_the_status_is_refused(monkeypatch):
+    monkeypatch.setattr(mission, "_client", lambda: RoutingClient({
+        mission.LIST_COMMAND: {"accepted": True, "result": {"catalog": _opti_track_catalog()}},
+        mission.STATUS_COMMAND: {"accepted": False, "message": "mission executor unavailable"},
+    }))
+    listed = mission.list_entries(Namespace(all=False))
+    assert listed.outcome is Outcome.SUCCESS
+    assert "The selected mission is unknown: mission executor unavailable." in listed.payload["display"]
+    assert "profile default" in listed.payload["display"]
+    assert not any(line.startswith("*") for line in listed.payload["display"].splitlines())
+
+
+def test_abbreviated_routing_options_are_not_forwarded_or_shown():
+    from iii.runtime_routing import _strip_runtime_target
+
+    assert _strip_runtime_target(["--runtime", "opti_track", "--host", "iii.local", "mission", "list"]) == ["mission", "list"]
+    assert _strip_runtime_target(["--runtime-t=hil", "--ho=pi", "system", "status"]) == ["system", "status"]
+    assert _strip_runtime_target(["system", "start", "--confirm"]) == ["system", "start", "--confirm"]
