@@ -110,6 +110,10 @@ def _source_paths(
             raise ValueError(f"--path must remain inside {workspace}: {raw}") from exc
         if not candidate.exists():
             raise ValueError(f"deployment path does not exist: {raw}")
+        # The host's flight data is the only copy of unpulled flights; a
+        # mirrored sync would replace it with this computer's.
+        if candidate == workspace / "flight-data" or (workspace / "flight-data") in candidate.parents:
+            raise ValueError(f"flight data is never deployed: {raw}")
         resolved.append(candidate)
     return tuple(resolved)
 

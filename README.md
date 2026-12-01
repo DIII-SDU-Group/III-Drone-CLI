@@ -14,7 +14,8 @@ Set `III_SSH_HOST` or source the matching workstation profile before a Pi
 command. Inside the devcontainer or Pi, source the local `setup/` profile and
 run `iii` directly without a remote hop. `iii qgc` operates the host-native
 pinned QGroundControl service; `iii api` controls the selected runtime API
-service, and `iii rosbag` controls the selected runtime recorder.
+service, and `iii rosbag` shows the selected runtime's flight recorder (which
+records every flight by itself) and lists, pulls and deletes its recordings.
 
 ## Direct aircraft loop
 

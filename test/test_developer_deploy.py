@@ -80,6 +80,14 @@ def test_explicit_path_can_deploy_an_intentional_work_in_progress(tmp_path):
     assert developer_deploy._source_paths(workspace, ["src"]) == (workspace / "src",)
 
 
+def test_flight_data_is_never_deployed(tmp_path):
+    workspace = _workspace(tmp_path / "workspace")
+    (workspace / "flight-data" / "opti_track").mkdir(parents=True)
+    for path in ("flight-data", "flight-data/opti_track"):
+        with pytest.raises(ValueError, match="flight data is never deployed"):
+            developer_deploy._source_paths(workspace, [path])
+
+
 def test_developer_deploy_dry_run_has_no_remote_side_effect(monkeypatch, tmp_path):
     workspace = _workspace(tmp_path / "workspace")
     receipts = tmp_path / "receipts"

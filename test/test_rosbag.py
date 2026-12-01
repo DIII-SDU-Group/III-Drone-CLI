@@ -1,9 +1,8 @@
 import json
-from pathlib import Path
-import subprocess
 
 from iii.__main__ import main
 from iii import rosbag
+from iii.result import Outcome
 
 
 class _Writer:
@@ -17,168 +16,57 @@ class _Writer:
         pass
 
 
-def _completed(command, code=0, stdout="", stderr=""):
-    return subprocess.CompletedProcess(command, code, stdout, stderr)
+NOW = 1796131500.0  # 2026-12-01 13:25:00 UTC
+
+RECORDING = {
+    "recording": True, "segment": "opti-track-hover",
+    "recording_id": "2026-12-01/opti-track-hover/2026-12-01_13-22-00Z",
+    "output_dir": "/home/iii/ws/flight-data/opti_track/rosbags/2026-12-01/opti-track-hover/2026-12-01_13-22-00Z",
+    "artifact_root": "/home/iii/ws/flight-data/opti_track/rosbags", "pid": 4242,
+    "started_at": "2026-12-01T13:22:00Z", "start_reason": "mission_started",
+    "flight_id": "2026-12-01_13-21-30Z", "airborne": True, "mission_active": True,
+    "mission_id": "opti-track-hover", "custom_operation_active": False,
+    "topics": ["/a", "/b", "/c"], "size_bytes": 12_300_000, "free_space_bytes": 25_300_000_000,
+    "error": "", "message": "",
+}
+
+IDLE = {**RECORDING, "recording": False, "segment": "", "recording_id": "", "started_at": "",
+        "start_reason": "", "airborne": False, "mission_active": False, "mission_id": "",
+        "topics": [], "size_bytes": 0}
 
 
-def test_rosbag_start_preserves_existing_topic_options_and_plan_gate(
-    monkeypatch, tmp_path
-):
-    script = tmp_path / "iii_rosbag.sh"
-    script.write_text("#!/bin/sh\n", encoding="utf-8")
-    script.chmod(0o755)
-    calls = []
-    monkeypatch.setattr(
-        rosbag.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs))
-        or _completed(command, stdout="recording started\n"),
-    )
-    environment = {
-        "III_ROSBAG_SCRIPT": str(script),
-        "III_OPERATION_STATE_DIR": str(tmp_path / "operations"),
-    }
-    args = [
-        "rosbag",
-        "start",
-        "--id",
-        "field run",
-        "--topic",
-        "/camera/image",
-        "--topic",
-        "/vehicle/state",
-        "--include-hidden",
-    ]
-    planned = _Writer()
-    assert (
-        main([*args, "--dry-run", "--json"], stdout=planned, environment=environment)
-        == 0
-    )
-    assert calls == []
-    result = json.loads(planned.value)
-    operation_id = result["operation"]["id"]
-    assert result["payload"]["plan"]["argv"] == args
-    assert (
-        main(
-            [
-                *args,
-                "--operation-id",
-                operation_id,
-                "--confirm",
-                "--non-interactive",
-                "--json",
-            ],
-            stdout=_Writer(),
-            environment=environment,
-        )
-        == 0
-    )
-    assert calls[0][0] == [
-        str(script),
-        "start",
-        "--id",
-        "field run",
-        "--topic",
-        "/camera/image",
-        "--topic",
-        "/vehicle/state",
-        "--include-hidden",
-    ]
-    assert calls[0][1]["capture_output"] is True
+def test_status_shows_segment_age_reason_and_flight(monkeypatch):
+    monkeypatch.setattr(rosbag, "query_status", lambda args: {"available": True, "status": RECORDING})
+    result = rosbag.status(None, clock=lambda: NOW)
+    assert result.outcome is Outcome.SUCCESS
+    assert result.summary == "Recording segment opti-track-hover for 3 min 0 s."
+    display = result.payload["display"]
+    assert "recording segment opti-track-hover (started by mission started)" in display
+    assert "2026-12-01/opti-track-hover/2026-12-01_13-22-00Z" in display
+    assert "Flight:     2026-12-01_13-21-30Z" in display
+    assert "airborne; mission opti-track-hover; no custom operation" in display
+    assert "Topics:     3" in display and "12.3 MB; 25.3 GB free" in display
 
 
-def test_rosbag_clear_requires_explicit_force_before_script_call(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        rosbag.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs)),
-    )
-    stdout = _Writer()
-    assert main(["rosbag", "clear", "--json"], stdout=stdout) == 64
-    assert calls == []
+def test_status_idle_and_recorder_error(monkeypatch):
+    monkeypatch.setattr(rosbag, "query_status",
+                        lambda args: {"available": True, "status": {**IDLE, "error": "ros2 bag exited (status 1)"}})
+    result = rosbag.status(None, clock=lambda: NOW)
+    assert result.outcome is Outcome.WARNING
+    assert result.summary == "Not recording: on the ground; no mission; no custom operation."
+    assert "ros2 bag exited" in result.findings[0].message
 
 
-def test_rosbag_clear_force_still_requires_confirmed_operation_plan(
-    monkeypatch, tmp_path
-):
-    script = tmp_path / "iii_rosbag.sh"
-    script.write_text("#!/bin/sh\n", encoding="utf-8")
-    script.chmod(0o755)
-    calls = []
-    monkeypatch.setattr(
-        rosbag.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs)),
-    )
-    output = _Writer()
-    environment = {
-        "III_ROSBAG_SCRIPT": str(script),
-        "III_OPERATION_STATE_DIR": str(tmp_path / "operations"),
-    }
-    assert (
-        main(
-            ["rosbag", "clear", "--force", "--dry-run", "--json"],
-            stdout=output,
-            environment=environment,
-        )
-        == 0
-    )
-    result = json.loads(output.value)
-    assert result["payload"]["plan"]["argv"] == ["rosbag", "clear", "--force"]
-    assert calls == []
+def test_status_without_recorder_fails(monkeypatch):
+    monkeypatch.setattr(rosbag, "query_status",
+                        lambda args: {"available": False, "detail": "/mission/rosbag_recorder/recording_status is not offered"})
+    result = rosbag.status(None)
+    assert result.outcome is Outcome.FAILED
+    assert result.code == "III_ROSBAG_RECORDER_UNAVAILABLE"
 
 
-def test_rosbag_delete_refusal_and_script_exit_are_retained(monkeypatch, tmp_path):
-    script = tmp_path / "iii_rosbag.sh"
-    script.write_text("#!/bin/sh\n", encoding="utf-8")
-    script.chmod(0o755)
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append((command, kwargs))
-        return _completed(command, 1, "", "a recording is active; stop it first\n")
-
-    monkeypatch.setattr(rosbag.subprocess, "run", run)
-    stdout = _Writer()
-    environment = {
-        "III_ROSBAG_SCRIPT": str(script),
-        "III_OPERATION_STATE_DIR": str(tmp_path / "operations"),
-    }
-    assert (
-        main(
-            [
-                "rosbag",
-                "delete",
-                "capture-001",
-                "--confirm",
-                "--non-interactive",
-                "--json",
-            ],
-            stdout=stdout,
-            environment=environment,
-        )
-        == 30
-    )
-    result = json.loads(stdout.value)
-    assert result["code"] == "III_ROSBAG_DELETE_FAILED"
-    assert result["payload"]["exit_status"] == 1
-    assert "a recording is active" in result["payload"]["stderr"]
-    assert calls[0][0] == [str(script), "delete", "capture-001"]
-
-
-def test_rosbag_human_output_is_rendered_and_supports_list(monkeypatch, tmp_path):
-    script = Path(rosbag.SCRIPT_DEFAULT)
-    calls = []
-    monkeypatch.setattr(
-        rosbag.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs))
-        or _completed(command, stdout="No recordings.\n"),
-    )
-    stdout = _Writer()
-    # list now reads the recordings itself (rosbag_files); status still uses
-    # the recorder helper.
-    assert main(["rosbag", "status"], stdout=stdout) == 0
-    assert "No recordings." in stdout.value
-    assert calls[0][0] == [str(script), "status"]
+def test_start_and_stop_are_gone():
+    for action in ("start", "stop"):
+        stdout = _Writer()
+        assert main(["rosbag", action, "--json"], stdout=stdout) == 64
+        assert json.loads(stdout.value)["outcome"] == "usage_error"

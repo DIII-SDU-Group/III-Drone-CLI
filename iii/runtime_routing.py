@@ -19,7 +19,7 @@ from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outco
 TARGETS = ("sim", "hil", "real", "opti_track")
 TARGET_PROFILES = {target: target for target in TARGETS}
 ALLOWED_TARGETS = {"dev": {"sim", "hil"}, "deploy": {"real", "opti_track"}}
-RUNTIME_PATHS = {"system", "mission", "api", "rosbag"}
+RUNTIME_PATHS = {"system", "mission", "api", "rosbag", "logs", "flight-data"}
 CONFIG_RUNTIME_PATHS = {("config", "sim"), ("config", "sync")}
 CLI_TREE_RELATIVE = "tools/III-Drone-CLI"
 REMOTE_WORKSPACE = "/home/iii/ws"
@@ -202,7 +202,15 @@ def add_target_arguments(parser: argparse.ArgumentParser) -> None:
 
 # Runtime commands that run on the ground computer and reach the runtime host
 # themselves (over SSH), so they can compare with and copy to this computer.
-LOCAL_RUNTIME_PATHS = {("rosbag", "list"), ("rosbag", "info"), ("rosbag", "pull")}
+LOCAL_RUNTIME_PATHS = {
+    ("rosbag", "list"),
+    ("rosbag", "info"),
+    ("rosbag", "pull"),
+    ("rosbag", "delete"),
+    ("rosbag", "clear"),
+    *((("logs", action) for action in ("list", "info", "pull", "delete", "clear"))),
+    *((("flight-data", action) for action in ("list", "pull", "clear"))),
+}
 
 
 def is_runtime_path(path: Sequence[str]) -> bool:

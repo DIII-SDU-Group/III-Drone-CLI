@@ -225,6 +225,8 @@ def test_every_existing_parser_leaf_is_inventory_covered():
         "qgc",
         "api",
         "rosbag",
+        "logs",
+        "flight-data",
         "opti-track",
         "gc",
     }
