@@ -59,6 +59,7 @@ PROGRESS_STREAM_COMMANDS = {
     ("deploy", "missions"),
     ("opti-track", "calibrate"),
     ("px4", "log", "pull"),
+    ("rosbag", "pull"),
     ("gc", "start"),
     ("gc", "restart"),
     ("gc", "stop"),
@@ -239,7 +240,10 @@ def main(
 
     runtime_host = getattr(args, "runtime_host", None)
     if runtime_host is not None:
-        if not runtime_routing.is_runtime_path(path):
+        if not (
+            runtime_routing.is_runtime_path(path)
+            or tuple(path[:2]) in runtime_routing.LOCAL_RUNTIME_PATHS
+        ):
             result = parser_result(
                 argv=parser_argv,
                 help_text=selected_parser.format_help(),

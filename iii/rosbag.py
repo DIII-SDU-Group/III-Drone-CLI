@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 from typing import Mapping
 
+from . import rosbag_files
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -104,9 +105,30 @@ def _run(args: argparse.Namespace) -> CommandResult:
 
 def initialize(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="rosbag_action", required=True)
-    for action in ("status", "list"):
-        action_parser = subparsers.add_parser(action, help=f"Rosbag {action}")
-        action_parser.set_defaults(func=_run, _iii_mutating=False)
+    status_parser = subparsers.add_parser("status", help="the recorder's state: active recording, owner, free space")
+    status_parser.set_defaults(func=_run, _iii_mutating=False)
+
+    # list, info and pull run here and reach the runtime host over SSH from a
+    # ground computer (see rosbag_files); the others act on the host's recorder.
+    list_parser = subparsers.add_parser(
+        "list", help="the host's recordings: start, length, size, state, and whether they are on this computer"
+    )
+    list_parser.set_defaults(func=rosbag_files.list_recordings, _iii_mutating=False)
+    list_parser.add_argument("--dest", default=None, help="where pulled recordings are (default: rosbags/ in the workspace)")
+
+    info_parser = subparsers.add_parser("info", help="one recording's length, size, and messages per topic")
+    info_parser.set_defaults(func=rosbag_files.info, _iii_mutating=False)
+    info_parser.add_argument("name", help="the recording's name, as 'iii rosbag list' shows it")
+
+    pull_parser = subparsers.add_parser(
+        "pull", help="copy finished recordings to rosbags/ (default: every one not on this computer yet)"
+    )
+    pull_parser.set_defaults(func=rosbag_files.pull, _iii_mutating=False)
+    pull_parser.add_argument("--latest", action="store_true", help="only the newest finished recording")
+    pull_parser.add_argument("--name", action="append", help="a recording by name (repeatable)")
+    pull_parser.add_argument("--since", help="only recordings started on or after this UTC date (YYYY-MM-DD)")
+    pull_parser.add_argument("--repull", action="store_true", help="copy selected recordings again even if already here")
+    pull_parser.add_argument("--dest", default=None, help="directory for the recordings (default: rosbags/ in the workspace)")
 
     start_parser = subparsers.add_parser("start", help="Start recording ROS topics")
     start_parser.set_defaults(func=_run, _iii_mutating=True)

@@ -177,6 +177,8 @@ def test_rosbag_human_output_is_rendered_and_supports_list(monkeypatch, tmp_path
         or _completed(command, stdout="No recordings.\n"),
     )
     stdout = _Writer()
-    assert main(["rosbag", "list"], stdout=stdout) == 0
+    # list now reads the recordings itself (rosbag_files); status still uses
+    # the recorder helper.
+    assert main(["rosbag", "status"], stdout=stdout) == 0
     assert "No recordings." in stdout.value
-    assert calls[0][0] == [str(script), "list"]
+    assert calls[0][0] == [str(script), "status"]

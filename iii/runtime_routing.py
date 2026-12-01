@@ -200,8 +200,13 @@ def add_target_arguments(parser: argparse.ArgumentParser) -> None:
     visit(parser, ())
 
 
+# Runtime commands that run on the ground computer and reach the runtime host
+# themselves (over SSH), so they can compare with and copy to this computer.
+LOCAL_RUNTIME_PATHS = {("rosbag", "list"), ("rosbag", "info"), ("rosbag", "pull")}
+
+
 def is_runtime_path(path: Sequence[str]) -> bool:
-    return bool(path) and (
+    return bool(path) and tuple(path[:2]) not in LOCAL_RUNTIME_PATHS and (
         path[0] in RUNTIME_PATHS or tuple(path[:2]) in CONFIG_RUNTIME_PATHS
     )
 
