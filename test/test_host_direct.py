@@ -40,10 +40,25 @@ def _passphrase_file(directory: Path, text: str = TEST_PASSPHRASE + "\n", mode: 
     return path
 
 
+def _ansible_through_run(monkeypatch):
+    """Route the streaming ansible runner through the test's subprocess.run fake."""
+    import os
+    from iii import host
+
+    def run_ansible(command, *, environment, stream):
+        env = {**os.environ, **environment}
+        completed = host.subprocess.run(command, check=False, text=True, capture_output=True, env=env)
+        return {"command": list(command), "returncode": completed.returncode,
+                "stdout": completed.stdout, "stderr": completed.stderr}
+
+    monkeypatch.setattr("iii.host._run_ansible", run_ansible)
+
+
 def _provision(argv, monkeypatch, *, which="/usr/bin/ansible-playbook", run=None):
     monkeypatch.setattr("iii.host.shutil.which", lambda _: which)
     if run is not None:
         monkeypatch.setattr("iii.host.subprocess.run", run)
+        _ansible_through_run(monkeypatch)
     output = StringIO()
     status = main(["host", "provision", "--host", "pi.local", *argv, "--json"], stdout=output)
     return status, json.loads(output.getvalue()), output.getvalue()
@@ -387,6 +402,7 @@ def test_host_provision_invokes_normal_inventory_and_uses_local_config(monkeypat
         return Completed()
 
     monkeypatch.setattr("iii.host.subprocess.run", fake_run)
+    _ansible_through_run(monkeypatch)
     output = StringIO()
     assert main(
         ["host", "provision", "--host", "pi.local", "--profile", "hil", "--json"], stdout=output

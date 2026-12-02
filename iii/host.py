@@ -14,9 +14,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from typing import Any, Mapping, Sequence
+import threading
+import time
+from typing import Any, Mapping, Sequence, TextIO
 
 from . import vehicle_gate
+from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -292,13 +295,32 @@ def _workspace() -> Path:
 
 
 def _run(
-    command: Sequence[str], *, dry_run: bool, environment: Mapping[str, str] | None = None
+    command: Sequence[str],
+    *,
+    dry_run: bool,
+    environment: Mapping[str, str] | None = None,
+    stream: TextIO | None = None,
 ) -> dict[str, Any]:
     if dry_run:
         return {"command": list(command), "returncode": None, "stdout": "", "stderr": ""}
     child_environment = os.environ.copy()
     if environment is not None:
         child_environment.update(environment)
+    if stream is not None:
+        # Long writes (dd status=progress) report on stderr: pass it through live.
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, env=child_environment)
+        errors: list[str] = []
+        while True:
+            chunk = process.stderr.read(256)
+            if not chunk:
+                break
+            errors.append(chunk)
+            stream.write(chunk)
+            stream.flush()
+        stdout = process.stdout.read()
+        return {"command": list(command), "returncode": process.wait(), "stdout": stdout,
+                "stderr": "".join(errors)}
     completed = subprocess.run(
         command, check=False, text=True, capture_output=True, env=child_environment
     )
@@ -308,6 +330,72 @@ def _run(
         "stdout": completed.stdout,
         "stderr": completed.stderr,
     }
+
+
+_ANSIBLE_PLAY = re.compile(r"^PLAY \[(.*)\]")
+_ANSIBLE_TASK = re.compile(r"^(?:TASK|RUNNING HANDLER) \[(.*)\]")
+
+
+def _run_ansible(
+    command: Sequence[str],
+    *,
+    environment: Mapping[str, str],
+    stream: TextIO | None,
+    clock=time.monotonic,
+) -> dict[str, Any]:
+    """Run ansible-playbook and show the current task, changes and failures as it goes.
+
+    The full output is kept for the result; the terminal shows one live line
+    with the task and its elapsed time (so a slow apt step is visibly alive),
+    a line per change and per failure, and a summary at the end.
+    """
+    child_environment = os.environ.copy()
+    child_environment.update(environment)
+    child_environment.update({"ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0", "PYTHONUNBUFFERED": "1"})
+    progress = Progress(stream, clock=clock)
+    process = subprocess.Popen(
+        list(command), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=child_environment, bufsize=1,
+    )
+    output: list[str] = []
+    state = {"task": "starting", "since": clock(), "tasks": 0, "changed": 0, "failed": 0}
+    started = clock()
+    lock = threading.Lock()
+
+    def read() -> None:
+        for line in process.stdout:
+            output.append(line)
+            text = line.rstrip()
+            with lock:
+                play = _ANSIBLE_PLAY.match(text)
+                task = _ANSIBLE_TASK.match(text)
+                if play:
+                    progress.line(f"Play: {play[1] or 'aircraft'}")
+                elif task:
+                    state.update(task=task[1], since=clock(), tasks=state["tasks"] + 1)
+                elif text.startswith("changed:"):
+                    state["changed"] += 1
+                    progress.line(f"  changed: {state['task']}")
+                elif text.startswith(("fatal:", "failed:")) or "UNREACHABLE!" in text:
+                    state["failed"] += 1
+                    progress.line(f"  FAILED: {state['task']}: {text[:240]}")
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        while process.poll() is None:
+            with lock:
+                progress.update(f"  [{state['tasks']:>3}] {state['task']} ({_duration(clock() - state['since'])}; "
+                                f"{_duration(clock() - started)} in all)")
+            time.sleep(1.0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        returncode = process.wait()
+        reader.join(timeout=5)
+    progress.line(f"Provisioning {'finished' if returncode == 0 else 'stopped'} after {_duration(clock() - started)}: "
+                  f"{state['tasks']} tasks, {state['changed']} changed, {state['failed']} failed.")
+    return {"command": list(command), "returncode": returncode, "stdout": "".join(output), "stderr": ""}
 
 
 def _direct_result(
@@ -435,8 +523,15 @@ def provision(args: argparse.Namespace) -> CommandResult:
     if getattr(args, "remove_wifi", False):
         command.extend(("-e", "iii_wifi_remove=true"))
     environment = {"ANSIBLE_CONFIG": str(root / "deployment/ansible/ansible.cfg")}
+    stream = getattr(args, "_iii_progress_stream", None)
+
+    def run(full_command: Sequence[str]) -> dict[str, Any]:
+        if dry_run:
+            return _run(full_command, dry_run=True)
+        return _run_ansible(full_command, environment=environment, stream=stream)
+
     if wifi is None:
-        result = _run(command, dry_run=dry_run, environment=environment)
+        result = run(command)
     elif dry_run or wifi.passphrase is None:
         result = _run([*command, "-e", WIFI_VARIABLES_PREVIEW], dry_run=True)
     else:
@@ -444,11 +539,7 @@ def provision(args: argparse.Namespace) -> CommandResult:
         # the run; the retained command shows its path, never its content.
         with tempfile.TemporaryDirectory(prefix="iii-wifi-") as private:
             variables = _write_wifi_variables(Path(private), wifi)
-            result = _run(
-                [*command, "-e", f"@{variables}"],
-                dry_run=dry_run,
-                environment=environment,
-            )
+            result = run([*command, "-e", f"@{variables}"])
     return _direct_result(
         command="iii host provision",
         target=target,
@@ -483,7 +574,7 @@ def image_write(args: argparse.Namespace) -> CommandResult:
     else:
         command = ["sudo", "dd", f"if={image}", f"of={device}", "bs=16M", "status=progress", "conv=fsync"]
     dry_run = bool(getattr(args, "_iii_dry_run", False))
-    result = _run(command, dry_run=dry_run)
+    result = _run(command, dry_run=dry_run, stream=getattr(args, "_iii_progress_stream", None))
     if result["returncode"] in {0, None} and args.developer_first_boot:
         result = _seed_first_boot(device, dry_run=dry_run)
     return _direct_result(

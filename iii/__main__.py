@@ -57,6 +57,8 @@ ROUTED_PROGRESS_COMMANDS = {
 PROGRESS_STREAM_COMMANDS = {
     ("deploy", "dev"),
     ("deploy", "missions"),
+    ("host", "provision"),
+    ("host", "image", "write"),
     ("opti-track", "calibrate"),
     ("flight-data", "pull"),
     ("flight-data", "clear"),
