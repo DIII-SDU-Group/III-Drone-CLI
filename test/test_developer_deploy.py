@@ -1247,7 +1247,13 @@ def test_every_deployment_restarts_the_daemon_and_the_runtime_api(monkeypatch, t
     result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", restart=False))
 
     assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
-    assert "systemctl restart iii-system-daemon.service iii-runtime-api.service" in calls[-1][-1]
+    restart = calls[-1][-1]
+    assert "systemctl restart iii-system-daemon.service iii-runtime-api.service" in restart
+    # The PX4 link unit is installed and (re)started before its clients.
+    assert "deployment/systemd/iii-px4-link.service /etc/systemd/system/iii-px4-link.service" in restart
+    assert restart.index("systemctl restart iii-px4-link.service") < restart.index(
+        "systemctl restart iii-system-daemon.service"
+    )
     receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
     assert receipt["restart"] is True
     assert receipt["vehicle_gate"]["allowed"] is True

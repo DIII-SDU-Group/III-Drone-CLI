@@ -911,15 +911,20 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         )
 
     # Every deployment ends with freshly started services, so the Pi never
-    # runs a mix of old processes and new files.
+    # runs a mix of old processes and new files. The PX4 link
+    # (iii-px4-link.service, docs/flight-data.md) goes first: the daemon and
+    # the Runtime API are its clients.
     if True:
         restart_command = (
             "set -e; "
+            f"sudo install -m 0644 {shlex.quote(remote_workspace)}/deployment/systemd/iii-px4-link.service "
+            "/etc/systemd/system/iii-px4-link.service; "
             f"sudo install -m 0644 {shlex.quote(remote_workspace)}/deployment/systemd/iii-system-daemon.service "
             "/etc/systemd/system/iii-system-daemon.service; "
             f"sudo install -m 0644 {shlex.quote(remote_workspace)}/deployment/systemd/iii-runtime-api.service "
             "/etc/systemd/system/iii-runtime-api.service; "
             "sudo systemctl daemon-reload; "
+            "sudo systemctl restart iii-px4-link.service; "
             "sudo systemctl restart iii-system-daemon.service iii-runtime-api.service"
         )
         run_stage(

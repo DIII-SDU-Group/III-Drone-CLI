@@ -224,8 +224,6 @@ def test_every_existing_parser_leaf_is_inventory_covered():
         "px4",
         "qgc",
         "api",
-        "rosbag",
-        "logs",
         "flight-data",
         "opti-track",
         "gc",
@@ -239,7 +237,7 @@ def test_every_existing_parser_leaf_is_inventory_covered():
         "mission",
         "config",
         "api",
-        "rosbag",
+        "flight-data",
     } == REQUIRED_COMMAND_FAMILIES
 
 

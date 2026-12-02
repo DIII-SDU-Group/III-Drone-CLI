@@ -606,7 +606,6 @@ def test_native_api_and_rosbag_commands_route_to_selected_runtime(
     )
     for command_args, expected_fragment in (
         (["api", "status", "--json"], "api status --json"),
-        (["rosbag", "status", "--json"], "rosbag status --json"),
     ):
         calls = []
 

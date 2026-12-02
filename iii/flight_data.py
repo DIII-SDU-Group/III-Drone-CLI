@@ -1,40 +1,176 @@
-"""The flight data tree, on the runtime host and mirrored on this computer.
+"""The flight data tree: on the runtime host, and mirrored on this computer.
 
-The runtime host keeps everything a flight leaves behind in
-``/home/iii/ws/flight-data/<profile>/`` (``rosbags/``, ``px4-logs/``, later
-``logs/``): the flight recorder writes its rosbags there and the Runtime API
-stages each PX4 log there when the aircraft disarms. The profile is the
-runtime's own, so data from different profiles never mixes. Pulling copies
-files to the same relative path under ``flight-data/`` in the workspace here
-(untracked), so this computer holds a mirror of the host's tree.
+The system daemon on the runtime host keeps one record per flight in
+``/home/iii/ws/flight-data/<profile>/<UTC date>/<UTC start>Z/``: ``flight.yaml``,
+``timeline.jsonl``, ``rosbag/``, ``px4/`` and ``logs/`` (see
+docs/flight-data.md). Pulling copies a flight to the same path under
+``flight-data/`` in the workspace here (untracked), so this computer holds a
+mirror of the host's tree. In SIM the devcontainer's workspace is the
+checkout, so the flights are already here.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import threading
-from typing import Callable
-
-from .px4_log import SSH_OPTIONS, workspace_root
+import time
+from typing import Callable, TextIO
 
 REMOTE_ROOT = "/home/iii/ws/flight-data"
 LOCAL_DIRECTORY = "flight-data"
+SSH_OPTIONS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+)
 
 
 class CopyError(RuntimeError):
     """An rsync copy from the runtime host failed."""
 
 
+# ---------------------------------------------------------------- formatting
+
+
+def _mb(size: float) -> str:
+    return f"{size / 1e6:.1f} MB"
+
+
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} min {seconds} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min"
+
+
+def _bar(fraction: float, width: int = 24) -> str:
+    filled = int(round(max(0.0, min(1.0, fraction)) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class Progress:
+    """Live progress on a terminal; periodic lines when not on a terminal."""
+
+    def __init__(self, stream: TextIO | None, *, clock: Callable[[], float] = time.monotonic):
+        self.stream = stream
+        self.tty = bool(stream is not None and getattr(stream, "isatty", lambda: False)())
+        self.clock = clock
+        self._width = 0
+        self._last_plain = 0.0
+
+    def line(self, text: str) -> None:
+        if self.stream is None:
+            return
+        self._clear()
+        self.stream.write(text + "\n")
+        self.stream.flush()
+
+    def update(self, text: str, *, force: bool = False) -> None:
+        if self.stream is None:
+            return
+        if self.tty:
+            self.stream.write("\r" + text.ljust(self._width))
+            self._width = len(text)
+            self.stream.flush()
+            return
+        now = self.clock()
+        if force or now - self._last_plain >= 5.0:
+            self.stream.write(text + "\n")
+            self.stream.flush()
+            self._last_plain = now
+
+    def _clear(self) -> None:
+        if self.tty and self._width:
+            self.stream.write("\r" + " " * self._width + "\r")
+            self._width = 0
+
+
+def _stage_line(prefix: str, stage: str, done: float, total: float, started: float, now: float) -> str:
+    fraction = done / total if total else 1.0
+    elapsed = now - started
+    rate = done / elapsed if elapsed > 0.2 else 0.0
+    # The first second is mostly start-up delay; an estimate from it misleads.
+    settled = elapsed >= 1.0 and fraction >= 0.02 and rate > 0
+    eta = f"{_duration((total - done) / rate)} left" if settled else "estimating"
+    return (
+        f"{prefix} {stage:<11} {_bar(fraction)} {fraction * 100:3.0f}%  "
+        f"{done / 1e6:5.1f}/{total / 1e6:.1f} MB  {rate / 1e3:5.0f} kB/s  {eta}"
+    )
+
+
+# ------------------------------------------------------------ local storage
+
+
+def workspace_root(environment: dict[str, str] | None = None) -> Path | None:
+    """The III workspace: the current directory's, else the installed checkout."""
+    env = os.environ if environment is None else environment
+    current = Path.cwd().resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / "deps" / "submodule-lock.txt").is_file() and (
+            candidate / "tools" / "III-Drone-CLI"
+        ).is_dir():
+            return candidate
+    install_root = env.get("III_GC_INSTALL_ROOT")
+    if install_root:
+        try:
+            manifest = json.loads((Path(install_root) / "install.json").read_text(encoding="utf-8"))
+            checkout = Path(manifest["checkout"]["checkout"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if checkout.is_dir():
+            return checkout
+    return None
+
+
+# ------------------------------------------------------------- where it is
+
+
+def environment(args: argparse.Namespace) -> dict[str, str]:
+    value = getattr(args, "_iii_environment", None)
+    return dict(os.environ if value is None else value)
+
+
+def runtime_target(args: argparse.Namespace) -> str:
+    env = environment(args)
+    return str(getattr(args, "runtime_target", None) or env.get("III_RUNTIME_TARGET") or "")
+
+
+def remote(args: argparse.Namespace) -> bool:
+    """The flights are on another host: a ground computer serving a Pi.
+
+    From a ground computer (the native GC install) the runtime host is the Pi,
+    except for SIM, whose devcontainer writes into this checkout.
+    """
+    return bool(environment(args).get("III_GC_INSTALL_ROOT")) and runtime_target(args) != "sim"
+
+
+def host(args: argparse.Namespace) -> str:
+    env = environment(args)
+    return (getattr(args, "runtime_host", None) or env.get("III_SSH_HOST")
+            or env.get("III_RUNTIME_HOST") or "iii.local")
+
+
+def where(args: argparse.Namespace) -> str:
+    return host(args) if remote(args) else "this computer"
+
+
 def local_root(args: argparse.Namespace) -> Path | None:
-    """The mirror here: ``--dest``, else ``flight-data/`` in the workspace."""
+    """The tree here: ``--dest``, else ``flight-data/`` in the workspace."""
     if getattr(args, "dest", None):
         return Path(args.dest).expanduser().resolve()
-    environment = getattr(args, "_iii_environment", None)
-    root = workspace_root(dict(os.environ if environment is None else environment))
+    root = workspace_root(environment(args))
+    if root is None and Path(REMOTE_ROOT).is_dir():
+        return Path(REMOTE_ROOT)  # on the runtime host itself
     return None if root is None else root / LOCAL_DIRECTORY
 
 
@@ -49,12 +185,15 @@ _PROGRESS = re.compile(r"^\s*([\d,]+)\s+(\d+)%\s+(\S+)\s+(\d+:\d+:\d+)")
 
 
 def rsync(ssh_target: str, remote_path: str, target: Path, on_bytes: Callable[[int], None]) -> None:
-    """Copy ``remote_path`` (a file, or a directory when it ends in '/') to ``target``."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+    """Copy ``remote_path`` (a directory when it ends in '/') to ``target``, in place.
+
+    Files still being written on the host (``*.part``) are left out.
+    """
+    target.mkdir(parents=True, exist_ok=True)
     command = [
-        "rsync", "-a", "--partial", "--info=progress2", "--no-inc-recursive",
-        "-e", "ssh " + " ".join(SSH_OPTIONS), f"{ssh_target}:{remote_path}",
-        str(target) + ("/" if remote_path.endswith("/") else ""),
+        "rsync", "-a", "--partial", "--info=progress2", "--no-inc-recursive", "--exclude=*.part",
+        "--exclude=*.part.cancelled", "-e", "ssh " + " ".join(SSH_OPTIONS), f"{ssh_target}:{remote_path}",
+        str(target) + "/",
     ]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     errors: list[bytes] = []

@@ -252,7 +252,7 @@ def _tail_latest_log(
 def _tail_file(path: str | Path, follow: bool, lines: int = 200) -> int:
     target = str(path)
     cmd = (
-        ["tail", "-f", target] if follow else ["tail", "-n", str(max(1, lines)), target]
+        ["tail", "-F", target] if follow else ["tail", "-n", str(max(1, lines)), target]
     )
     return subprocess.run(cmd, check=False).returncode
 
@@ -859,6 +859,15 @@ def kill_session(args):
         )
         exit(1)
 
+    # The daemon refuses while the newest PX4 log downloads; killing the
+    # session would cut it. A daemon that is not running has nothing to refuse.
+    client = _local_client()
+    if client.ping():
+        try:
+            client._request({"command": "kill_session"}, timeout_sec=10.0)
+        except RuntimeError as exc:
+            print(str(exc))
+            exit(1)
     success = TmuxHandler().kill_session(_session_name())
     exit(0 if success else 1)
 

@@ -58,13 +58,6 @@ PROGRESS_STREAM_COMMANDS = {
     ("deploy", "dev"),
     ("deploy", "missions"),
     ("opti-track", "calibrate"),
-    ("px4", "log", "pull"),
-    ("rosbag", "pull"),
-    ("rosbag", "delete"),
-    ("rosbag", "clear"),
-    ("logs", "pull"),
-    ("logs", "delete"),
-    ("logs", "clear"),
     ("flight-data", "pull"),
     ("flight-data", "clear"),
     ("gc", "start"),
@@ -137,19 +130,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     api.initialize(parser_api)
 
-    rosbag = import_module("iii.rosbag")
-    parser_rosbag = subparsers.add_parser(
-        "rosbag", help="The flight recorder and its recordings (recording is automatic)"
-    )
-    rosbag.initialize(parser_rosbag)
-
-    parser_logs = subparsers.add_parser(
-        "logs", help="The runtime host's session logs, per III system run"
-    )
-    import_module("iii.session_logs").initialize(parser_logs)
 
     parser_flight_data = subparsers.add_parser(
-        "flight-data", help="Rosbags, PX4 logs and session logs together: list, pull, clear"
+        "flight-data", help="Flights: rosbag, III logs and PX4 logs per flight; status, list, info, pull, clear"
     )
     import_module("iii.flight_data_commands").initialize(parser_flight_data)
 
@@ -264,7 +247,7 @@ def main(
             result = parser_result(
                 argv=parser_argv,
                 help_text=selected_parser.format_help(),
-                error="--host selects a runtime only for system, api, config, rosbag, logs and flight-data commands.",
+                error="--host selects a runtime only for system, api, config and flight-data commands.",
                 path=path,
             )
             return render(result, output=options.output, stdout=out, stderr=err)

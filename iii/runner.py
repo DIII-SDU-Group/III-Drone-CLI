@@ -40,7 +40,7 @@ REQUIRED_COMMAND_FAMILIES = {
     "mission",
     "config",
     "api",
-    "rosbag",
+    "flight-data",
 }
 
 

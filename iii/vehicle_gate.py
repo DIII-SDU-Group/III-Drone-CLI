@@ -110,7 +110,7 @@ def evaluate(
         return _unreadable(
             profile, f"the Runtime API's vehicle state could not be read: {exc}", force
         )
-    refusal = vehicle_refusal(vehicle)
+    refusal = vehicle_refusal(vehicle) or px4_log_download_refusal(api_host or host, port)
     if refusal is None:
         return RestartGate(True, profile, "the aircraft is disarmed and landed")
     if refusal in _NEVER_OVERRIDABLE:
@@ -118,12 +118,35 @@ def evaluate(
     return _unreadable(profile, refusal, force)
 
 
+def px4_log_download_refusal(host: str, port: str) -> str | None:
+    """Why to wait: the system daemon is downloading the PX4 log of the flight that just ended.
+
+    A restart would cut that download; it takes about a minute. An older API
+    without flight data, or one that does not answer, does not block.
+    """
+    try:
+        state = RuntimeApiClient(base_url=f"http://{host}:{port}", timeout_seconds=4.0).flight_data_status()
+    except Exception:  # never let this check break the gate itself
+        return None
+    px4_log = state.get("px4_log") if isinstance(state, dict) else None
+    if not isinstance(px4_log, dict) or not px4_log.get("blocking"):
+        return None
+    progress = float(px4_log.get("progress") or 0.0)
+    eta = px4_log.get("eta_seconds")
+    return (f"the PX4 log {px4_log.get('file') or ''} is downloading ({progress * 100:.0f}%"
+            + (f", about {int(eta)} s left" if eta is not None else "") + "); wait for it or check "
+            "'iii flight-data status'")
+
+
 def rejection(command: str, gate: RestartGate, *, target: str) -> CommandResult:
     overridable = gate.reason not in _NEVER_OVERRIDABLE
+    downloading = gate.reason.startswith("the PX4 log ")
     return CommandResult(
         command=command,
         outcome=Outcome.REJECTED,
         summary=(
+            "A PX4 log is downloading on the Pi; nothing was changed and no service was restarted."
+            if downloading else
             "The aircraft is not provably disarmed and landed; nothing was changed "
             "and no service was restarted."
         ),
@@ -135,8 +158,9 @@ def rejection(command: str, gate: RestartGate, *, target: str) -> CommandResult:
                 GATE_REJECTED,
                 gate.reason
                 + (
-                    ". Power the flight controller and check its MAVLink link, or pass "
-                    "--force when you know the aircraft is disarmed on the ground."
+                    (". --force cuts the download (it resumes after the next flight)." if downloading else
+                     ". Power the flight controller and check its MAVLink link, or pass "
+                     "--force when you know the aircraft is disarmed on the ground.")
                     if overridable
                     else ". --force does not override an armed or flying aircraft."
                 ),

@@ -113,7 +113,7 @@ def test_tail_file_follows_direct_log_path(monkeypatch, tmp_path):
     monkeypatch.setattr(system.subprocess, "run", fake_run)
 
     assert system._tail_file(log_file, follow=True) == 0
-    assert calls == [["tail", "-f", str(log_file)]]
+    assert calls == [["tail", "-F", str(log_file)]]
 
 
 def test_shutdown_treats_not_booted_daemon_as_success(monkeypatch, capsys):

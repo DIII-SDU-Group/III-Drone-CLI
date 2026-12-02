@@ -74,6 +74,11 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/vehicle/status")
 
+    def flight_data_status(self) -> dict[str, Any]:
+        """Return the system daemon's flight data state (open flight, PX4 log download, ...)."""
+
+        return self._request("GET", "/cli/flight-data/status")
+
     def px4_parameter_baseline(self) -> dict[str, Any]:
         """Compare the flight controller's parameters with the profile's baseline."""
 
