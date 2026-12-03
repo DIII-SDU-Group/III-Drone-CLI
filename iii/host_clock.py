@@ -25,6 +25,7 @@ import subprocess
 import time
 from typing import Any, Mapping
 
+from . import host_resolution
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 from .runtime_routing import RouteTimeouts
@@ -173,11 +174,14 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def _ssh(target: str, script: str, *, timeout: float) -> subprocess.CompletedProcess[str]:
+def _ssh(
+    target: str, script: str, *, timeout: float, options: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
     command = [
         "ssh",
         "-T",
         *RouteTimeouts(ssh_connect_timeout=SSH_CONNECT_TIMEOUT_SECONDS).ssh_options(),
+        *options,
         target,
         script,
     ]
@@ -269,6 +273,7 @@ class _Sync:
         self.user: str = args.user
         self.profile: str = args.profile
         self.target = f"{self.user}@{self.host}"
+        self.resolved = host_resolution.ResolvedHost(self.host)
         self.started = _monotonic()
         self.deadline = self.started + DEADLINE_SECONDS
         self.payload: dict[str, Any] = {
@@ -291,7 +296,12 @@ class _Sync:
         return self.deadline - _monotonic()
 
     def ssh(self, script: str) -> subprocess.CompletedProcess[str]:
-        return _ssh(self.target, script, timeout=min(REMOTE_TIMEOUT_SECONDS, self.remaining()))
+        return _ssh(
+            self.target,
+            script,
+            timeout=min(REMOTE_TIMEOUT_SECONDS, self.remaining()),
+            options=tuple(self.resolved.ssh_options()),
+        )
 
     def result(
         self,
@@ -349,6 +359,15 @@ class _Sync:
                 "The aircraft host is invalid; nothing was changed.",
                 "--host must be a hostname or IPv4 address",
             )
+        try:
+            self.resolved = host_resolution.resolve(self.host)
+        except host_resolution.HostResolutionError as exc:
+            return self.result(
+                Outcome.FAILED,
+                host_resolution.HOST_UNRESOLVED,
+                "The aircraft's name did not resolve; its clock is unchanged.",
+                str(exc),
+            )
         refusal = self.vehicle_gate()
         if refusal is not None:
             return refusal
@@ -381,7 +400,7 @@ class _Sync:
     def vehicle_gate(self) -> CommandResult | None:
         try:
             client = RuntimeApiClient(
-                base_url=f"http://{self.host}:{os.environ.get('III_RUNTIME_API_PORT', '8765')}",
+                base_url=f"http://{self.resolved.address}:{os.environ.get('III_RUNTIME_API_PORT', '8765')}",
                 timeout_seconds=API_TIMEOUT_SECONDS,
             )
             identity = client.identity()

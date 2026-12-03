@@ -26,6 +26,14 @@ iii host inspect --host iii.local
 iii px4 inspect --host iii.local
 ```
 
+When a `.local` host such as `iii.local` does not resolve (mDNS can be slow
+right after the Pi boots), the Pi-facing commands retry once and then use the
+address the name last resolved to, with one `Note:` line; SSH verifies that
+address against the name's known host key (`HostKeyAlias`). Without a
+remembered address they are refused with `III_HOST_UNRESOLVED`; pass the Pi's
+IPv4 address with `--host`. See the workspace's
+`docs/ground-computer-installation.md`.
+
 `iii deploy dev` uses normal SSH and rsync to synchronize the clean direct
 children of `src/`, plus `setup/`, `scripts/`, `tools/`, and `deployment/`, into
 `/home/iii/ws`. By default, source-only deploys leave dirty source components

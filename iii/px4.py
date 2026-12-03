@@ -7,7 +7,7 @@ import re
 import shlex
 import subprocess
 
-from . import px4_baseline
+from . import host_resolution, px4_baseline
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -106,7 +106,9 @@ def _remote_script(requested: str | None) -> str:
 def inspect(args: argparse.Namespace) -> CommandResult:
     target = f"{args.user}@{args.host}"
     requested = getattr(args, "profile", None)
-    command = ["ssh", target, _remote_script(requested)]
+    command = [
+        "ssh", *host_resolution.ssh_options(args.host), target, _remote_script(requested)
+    ]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     failed = completed.returncode != 0
     output = completed.stdout

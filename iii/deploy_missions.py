@@ -31,7 +31,7 @@ import tempfile
 from types import ModuleType
 from typing import Any, Mapping, Sequence
 
-from . import vehicle_gate
+from . import host_resolution, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 COMMAND = "iii deploy missions"
@@ -104,15 +104,19 @@ def _target(args: argparse.Namespace) -> str:
     return f"{args.user}@{args.host}"
 
 
-def _ssh_options() -> list[str]:
-    return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1"]
+def _ssh_options(args: argparse.Namespace) -> list[str]:
+    # A remembered address stands in for an unresolvable .local name.
+    return [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+        *host_resolution.ssh_options(args.host),
+    ]
 
 
 def _ssh(args: argparse.Namespace, script: str, *, capture_bytes: bool = False) -> subprocess.CompletedProcess:
     """Run a bash script on the Pi."""
 
     return subprocess.run(
-        ["ssh", *_ssh_options(), _target(args), "bash -c " + shlex.quote(script)],
+        ["ssh", *_ssh_options(args), _target(args), "bash -c " + shlex.quote(script)],
         check=False,
         capture_output=True,
         text=not capture_bytes,
@@ -129,7 +133,7 @@ def _rsync(args: argparse.Namespace, source: Path, remote_path: str) -> subproce
             "-a",
             "--copy-links",
             "--mkpath",
-            "--rsh=" + shlex.join(["ssh", *_ssh_options()]),
+            "--rsh=" + shlex.join(["ssh", *_ssh_options(args)]),
             f"{source}/",
             f"{_target(args)}:{remote_path}/",
         ],
@@ -430,7 +434,7 @@ def deploy(args: argparse.Namespace) -> CommandResult:
                     payload, target=target,
                 )
             gate = vehicle_gate.evaluate(
-                args.host, args.user, force=bool(getattr(args, "force", False)), ssh_options=_ssh_options()
+                args.host, args.user, force=bool(getattr(args, "force", False)), ssh_options=_ssh_options(args)
             )
             payload["vehicle_gate"] = gate.as_dict()
             if not gate.allowed:

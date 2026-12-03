@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import vehicle_gate
+from . import host_resolution, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -194,7 +194,10 @@ def _wifi_slot_problem(target: str, profile: str) -> str | None:
         "&& echo III_WIFI_SLOT_PRESENT; exit 0"
     )
     completed = subprocess.run(
-        ["ssh", target, script], check=False, capture_output=True, text=True
+        ["ssh", *host_resolution.ssh_options_for_target(target), target, script],
+        check=False,
+        capture_output=True,
+        text=True,
     )
     if completed.returncode != 0:
         detail = completed.stderr.strip().splitlines()
@@ -446,6 +449,7 @@ def inspect(args: argparse.Namespace) -> CommandResult:
     result = _run(
         [
             "ssh",
+            *host_resolution.ssh_options(args.host),
             target,
             "hostname; id; systemctl is-active iii-system-daemon.service iii-runtime-api.service; ip -brief address",
         ],
@@ -520,6 +524,18 @@ def provision(args: argparse.Namespace) -> CommandResult:
         "-e",
         f"iii_ros_domain_id={ros_domain_id}",
     ]
+    if not dry_run:
+        # A remembered address replaces an unresolvable .local name; SSH checks
+        # it against the name's known host key.
+        resolved = host_resolution.resolve(args.host)
+        if resolved.fallback_address is not None:
+            command.extend((
+                "-e",
+                json.dumps({
+                    "ansible_host": resolved.fallback_address,
+                    "ansible_ssh_extra_args": f"-o HostKeyAlias={resolved.host}",
+                }),
+            ))
     if getattr(args, "remove_wifi", False):
         command.extend(("-e", "iii_wifi_remove=true"))
     environment = {"ANSIBLE_CONFIG": str(root / "deployment/ansible/ansible.cfg")}

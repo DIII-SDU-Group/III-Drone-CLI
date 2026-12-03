@@ -12,7 +12,7 @@ from time import sleep as real_sleep
 
 import pytest
 
-from iii import developer_deploy
+from iii import developer_deploy, host_resolution
 from iii.__main__ import build_parser, main
 from iii.runner import inventory_parser
 
@@ -257,6 +257,8 @@ def test_canonical_dns_timeout_is_receipted_before_mutation(monkeypatch, tmp_pat
         }
 
     monkeypatch.setattr(developer_deploy, "_run", timeout_lookup)
+    # The retry does not resolve either and no address is remembered.
+    monkeypatch.setattr(host_resolution, "_lookup", lambda host: [])
     result = developer_deploy.deploy(_args(workspace, receipts, host="iii.local"))
 
     assert result.code == "III_DEVELOPER_DEPLOY_FAILED"
@@ -265,6 +267,99 @@ def test_canonical_dns_timeout_is_receipted_before_mutation(monkeypatch, tmp_pat
     assert receipt["commands"][0]["stage"] == "Pi peer DNS lookup"
     assert receipt["commands"][0]["timed_out"] is True
     assert not any(item["command"][0] in {"ssh", "rsync"} for item in receipt["commands"])
+    assert "iii host inspect --host iii.local" in receipt["commands"][-1]["stderr"]
+
+
+def test_canonical_dns_failure_uses_the_last_known_address(monkeypatch, tmp_path):
+    workspace = _workspace(tmp_path / "workspace")
+    receipts = tmp_path / "receipts"
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    host_resolution.remember("iii.local", "192.168.10.71")
+    monkeypatch.setattr(host_resolution, "_lookup", lambda host: [])
+    calls = []
+
+    def fake_run(command, *, dry_run, **kwargs):
+        calls.append(list(command))
+        if command[0] == sys.executable:
+            return {
+                "command": list(command), "returncode": 2, "stdout": "",
+                "stderr": "socket.gaierror: Name or service not known",
+                "log": "lookup.log", "interrupted": False,
+            }
+        return {"command": list(command), "returncode": 0, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(developer_deploy, "_run", fake_run)
+    progress = StringIO()
+    result = developer_deploy.deploy(
+        _args(workspace, receipts, host="iii.local", _iii_progress_stream=progress)
+    )
+
+    assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
+    transports = [call for call in calls if call[0] in {"ssh", "rsync"}]
+    assert transports
+    for command in transports:
+        rendered = " ".join(command)
+        assert "iii@iii.local" in rendered
+        assert "HostName=192.168.10.71" in rendered
+        assert "HostKeyAlias=iii.local" in rendered
+    assert (
+        "Note: iii.local did not resolve; using 192.168.10.71, its last known address."
+        in progress.getvalue()
+    )
+    assert "[done] Pi peer selection peer=192.168.10.71" in progress.getvalue()
+
+
+def test_retried_lookup_without_a_reachable_peer_still_fails(monkeypatch, tmp_path):
+    workspace = _workspace(tmp_path / "workspace")
+    receipts = tmp_path / "receipts"
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+
+    def unreachable(address, timeout):
+        raise OSError("no route")
+
+    monkeypatch.setattr(
+        developer_deploy, "socket", SimpleNamespace(create_connection=unreachable)
+    )
+    calls = []
+
+    def fake_run(command, *, dry_run, **kwargs):
+        calls.append(list(command))
+        if command[0] == sys.executable:
+            return {
+                "command": list(command), "returncode": 2, "stdout": "",
+                "stderr": "lookup failed", "log": "lookup.log", "interrupted": False,
+            }
+        return {"command": list(command), "returncode": 0, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(developer_deploy, "_run", fake_run)
+    result = developer_deploy.deploy(_args(workspace, receipts, host="iii.local"))
+
+    assert result.code == "III_DEVELOPER_DEPLOY_FAILED"
+    assert not any(call[0] in {"ssh", "rsync"} for call in calls)
+    assert "No reachable IPv4 address" in result.findings[0].message
+
+
+def test_reachable_canonical_peer_is_remembered(monkeypatch, tmp_path):
+    class Probe:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        developer_deploy, "socket",
+        SimpleNamespace(create_connection=lambda address, timeout: Probe()),
+    )
+    peer = developer_deploy._reachable_canonical_peer(
+        "iii.local",
+        dry_run=False,
+        run_lookup=lambda command, stage, **kwargs: _canonical_lookup_result(
+            command, {"log_path": tmp_path / "lookup.log"}
+        ) | {"log": str(tmp_path / "lookup.log")},
+    )
+    assert peer == "10.42.0.15"
+    assert host_resolution.remembered_address("iii.local") == "10.42.0.15"
 
 
 def test_canonical_dns_cancellation_is_receipted_before_mutation(monkeypatch, tmp_path):

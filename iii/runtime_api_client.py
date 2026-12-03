@@ -10,6 +10,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from . import host_resolution
+
 
 class RuntimeApiError(RuntimeError):
     """Raised when the remote runtime API cannot serve a CLI request."""
@@ -48,6 +50,11 @@ class RuntimeApiClient:
         # client must not report failure while that bounded operation is still
         # progressing on the aircraft.
         timeout = float(os.environ.get("III_RUNTIME_API_CLI_TIMEOUT_SEC", "210"))
+        try:
+            # An unresolvable .local name uses its last known address.
+            base_url = host_resolution.http_url(base_url)
+        except host_resolution.HostResolutionError as exc:
+            raise RuntimeApiError(str(exc)) from exc
         return cls(base_url=base_url, timeout_seconds=timeout)
 
     def command(

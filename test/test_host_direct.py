@@ -625,3 +625,28 @@ def test_px4_remote_script_runs_the_aircraft_proof_against_a_fake_pi(monkeypatch
     assert (tools / "ros2.args").read_text(encoding="utf-8").split() == [
         "57", "topic", "echo", "--once", "/fmu/out/vehicle_status_v1", "px4_msgs/msg/VehicleStatus",
     ]
+
+
+def test_host_provision_reaches_an_unresolved_name_at_its_last_known_address(
+    monkeypatch, tmp_path
+):
+    from iii import host_resolution
+
+    _provision_workspace(monkeypatch, tmp_path)
+    host_resolution.remember("pi.local", "192.168.10.71")
+    monkeypatch.setattr(host_resolution, "_lookup", lambda host: [])
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(list(command))
+        return _Completed()
+
+    status, result, _ = _provision(["--profile", "hil"], monkeypatch, run=run)
+    assert status == 0, result
+    ansible = commands[-1]
+    assert ansible[1:3] == ["-i", "pi.local,"]
+    extra = json.loads(ansible[ansible.index("-e", ansible.index("iii_ros_domain_id=42") ) + 1])
+    assert extra == {
+        "ansible_host": "192.168.10.71",
+        "ansible_ssh_extra_args": "-o HostKeyAlias=pi.local",
+    }

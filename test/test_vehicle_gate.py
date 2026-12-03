@@ -76,3 +76,34 @@ def test_the_rejection_says_whether_force_applies():
         target="iii@pi.local",
     )
     assert "pass --force" in unknown.findings[0].message
+
+
+def test_an_unresolved_name_is_gated_at_its_last_known_address(monkeypatch):
+    from iii import host_resolution
+
+    host_resolution.remember("pi.local", "192.168.10.71")
+    monkeypatch.setattr(host_resolution, "_lookup", lambda host: [])
+    seen = {}
+
+    def profile(target, *, ssh_options=()):
+        seen["ssh"] = (target, list(ssh_options))
+        return "real", None
+
+    class Client:
+        def __init__(self, *, base_url, **_kwargs):
+            seen.setdefault("api", []).append(base_url)
+
+        def vehicle_status(self):
+            return SAFE
+
+        def flight_data_status(self):
+            return {}
+
+    monkeypatch.setattr(vehicle_gate, "provisioned_profile", profile)
+    monkeypatch.setattr(vehicle_gate, "RuntimeApiClient", Client)
+    assert real_evaluate("pi.local", "iii").allowed
+    assert seen["ssh"] == (
+        "iii@pi.local",
+        ["-o", "HostName=192.168.10.71", "-o", "HostKeyAlias=pi.local"],
+    )
+    assert seen["api"][0] == "http://192.168.10.71:8765"

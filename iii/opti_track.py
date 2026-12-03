@@ -14,6 +14,7 @@ import os
 import time
 from typing import Any, Callable
 
+from . import host_resolution
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 
@@ -28,7 +29,7 @@ WAIT_LIMIT_S = 600.0
 
 def _client(args: argparse.Namespace) -> RuntimeApiClient:
     port = os.environ.get("III_RUNTIME_API_PORT", "8765")
-    return RuntimeApiClient(base_url=f"http://{args.host}:{port}", timeout_seconds=20.0)
+    return RuntimeApiClient(base_url=f"http://{host_resolution.connect_address(args.host)}:{port}", timeout_seconds=20.0)
 
 
 def calibration_state(client: RuntimeApiClient) -> dict[str, Any] | None:

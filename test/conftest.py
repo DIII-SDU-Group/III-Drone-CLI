@@ -23,3 +23,17 @@ def _vehicle_gate_allows(monkeypatch):
         "evaluate",
         lambda *args, **kwargs: vehicle_gate.RestartGate(True, "hil", "test gate"),
     )
+
+
+@pytest.fixture(autouse=True)
+def _host_names_resolve(monkeypatch, tmp_path):
+    """Unit tests have no mDNS: .local names resolve, the record stays private."""
+
+    from iii import host_resolution
+
+    host_resolution.reset()
+    monkeypatch.setenv("III_HOST_ADDRESS_RECORD", str(tmp_path / "host-addresses.json"))
+    monkeypatch.setattr(host_resolution, "_lookup", lambda host: ["192.0.2.10"])
+    monkeypatch.setattr(host_resolution, "_sleep", lambda seconds: None)
+    yield
+    host_resolution.reset()

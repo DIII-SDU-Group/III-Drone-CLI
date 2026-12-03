@@ -21,6 +21,7 @@ import os
 import subprocess
 from typing import Any, Sequence
 
+from . import host_resolution
 from .host_clock import vehicle_refusal
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
@@ -92,6 +93,10 @@ def evaluate(
     ssh_options: Sequence[str] = (),
     api_host: str | None = None,
 ) -> RestartGate:
+    if api_host is None:
+        # A remembered address stands in for an unresolvable .local name.
+        api_host = host_resolution.connect_address(host)
+    ssh_options = host_resolution.with_ssh_options(ssh_options, host)
     profile, ssh_error = provisioned_profile(f"{user}@{host}", ssh_options=ssh_options)
     if profile is None:
         return _unreadable(None, f"the Pi could not be queried over SSH: {ssh_error}", force)

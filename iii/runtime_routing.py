@@ -13,6 +13,7 @@ import time
 from typing import Any, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit
 
+from . import host_resolution
 from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outcome
 
 
@@ -525,6 +526,9 @@ class RuntimeRoute:
     expected_cli_hash: str
     observed_cli_hash: str
     timeouts: RouteTimeouts = RouteTimeouts()
+    # HostName/HostKeyAlias when an unresolvable .local name uses its last
+    # known address (iii.host_resolution); empty otherwise.
+    ssh_host_options: tuple[str, ...] = ()
 
     @property
     def plan(self) -> dict[str, str]:
@@ -613,6 +617,7 @@ class RuntimeRoute:
             "ssh",
             "-tt" if tty else "-T",
             *self.timeouts.ssh_options(),
+            *self.ssh_host_options,
             f"{self.user}@{self.endpoint}",
             "bash -lc " + shlex.quote(setup_and_exec),
         ]
@@ -896,6 +901,7 @@ def _verify_identity(
     user: str,
     expected: str,
     timeouts: RouteTimeouts = RouteTimeouts(),
+    ssh_host_options: Sequence[str] = (),
 ) -> str:
     if route == "container":
         command = [
@@ -924,6 +930,7 @@ def _verify_identity(
             "ssh",
             "-T",
             *timeouts.ssh_options(),
+            *ssh_host_options,
             f"{user}@{endpoint}",
             identity_command,
         ]
@@ -1004,16 +1011,22 @@ def prepare_route(
             )
         route, endpoint = "container", containers[0]
         user, host = "iii", f"devcontainer:{endpoint}"
+        ssh_host_options: tuple[str, ...] = ()
     else:
         route = "ssh"
         user, endpoint = _command_target(environment)
         host = f"{user}@{endpoint}"
+        try:
+            ssh_host_options = tuple(host_resolution.ssh_options(endpoint))
+        except host_resolution.HostResolutionError as exc:
+            raise RuntimeRoutingError(exc.code, str(exc)) from exc
     observed_hash = _verify_identity(
         route=route,
         endpoint=endpoint,
         user=user,
         expected=expected_hash,
         timeouts=timeouts,
+        ssh_host_options=ssh_host_options,
     )
     return RuntimeRoute(
         install_root=install_root,
@@ -1027,6 +1040,7 @@ def prepare_route(
         expected_cli_hash=expected_hash,
         observed_cli_hash=observed_hash,
         timeouts=timeouts,
+        ssh_host_options=ssh_host_options,
     )
 
 

@@ -14,6 +14,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Iterator, Mapping, Sequence, TextIO
 
+from . import host_resolution
 from .operation import (
     OperationConflict,
     OperationError,
@@ -52,6 +53,27 @@ def _daemon_refusal(exc: BaseException, command: str) -> CommandResult | None:
         findings=(Finding(code, message),),
         next_actions=(),
         terminal_reason="The system daemon refused the command; retry once the reason has cleared.",
+    )
+
+
+def _host_unresolved(exc: BaseException, command: str) -> CommandResult | None:
+    """The Pi's .local name did not resolve and no last known address exists."""
+
+    if not isinstance(exc, host_resolution.HostResolutionError):
+        return None
+    return CommandResult(
+        command=command,
+        outcome=Outcome.REJECTED,
+        summary=f"{exc.host} did not resolve; nothing was run on the Pi.",
+        code=exc.code,
+        findings=(Finding(exc.code, str(exc), field="host"),),
+        next_actions=(
+            NextAction(
+                ("iii", "host", "inspect", "--host", exc.host),
+                "Retry once the Pi answers mDNS; the address is then remembered.",
+            ),
+        ),
+        terminal_reason="The Pi's name did not resolve and no last known address is recorded.",
     )
 
 
@@ -844,7 +866,9 @@ def invoke(
             stderr_buffer.getvalue(),
         )
     except BaseException as exc:
-        refusal = _daemon_refusal(exc, spec.identity)
+        refusal = _daemon_refusal(exc, spec.identity) or _host_unresolved(
+            exc, spec.identity
+        )
         if refusal is not None:
             if identifier:
                 store.transition(

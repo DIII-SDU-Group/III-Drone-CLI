@@ -22,6 +22,7 @@ import sys
 import time
 from typing import Any
 
+from . import host_resolution
 from .px4_mavlink import MavlinkError, Px4Link, open_transport
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
@@ -53,7 +54,7 @@ def _baseline_directory() -> Path:
 
 def _api(args: argparse.Namespace, *, timeout: float) -> RuntimeApiClient:
     port = os.environ.get("III_RUNTIME_API_PORT", "8765")
-    return RuntimeApiClient(base_url=f"http://{args.host}:{port}", timeout_seconds=timeout)
+    return RuntimeApiClient(base_url=f"http://{host_resolution.connect_address(args.host)}:{port}", timeout_seconds=timeout)
 
 
 def _pi_state(args: argparse.Namespace) -> tuple[dict[str, Any] | None, str | None]:

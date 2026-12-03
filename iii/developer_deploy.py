@@ -20,7 +20,7 @@ import tempfile
 from time import monotonic, sleep as _sleep, time_ns
 from typing import Any, Mapping, Sequence
 
-from . import vehicle_gate
+from . import host_resolution, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -383,8 +383,13 @@ def _reachable_canonical_peer(
     *,
     dry_run: bool,
     run_lookup: Any,
+    note: Any = None,
 ) -> str | None:
-    """Resolve and probe one IPv4 peer for the canonical multi-homed Pi name."""
+    """Resolve and probe one IPv4 peer for the canonical multi-homed Pi name.
+
+    When mDNS does not answer, a short retry follows and then the address the
+    name last resolved to; the reachable peer is remembered for that purpose.
+    """
 
     if dry_run or host.lower().rstrip(".") != "iii.local":
         return None
@@ -404,11 +409,25 @@ def _reachable_canonical_peer(
         if completed.get("timed_out"):
             completed["stderr"] = "IPv4 lookup exceeded the 8-second timeout"
         reason = completed.get("stderr", "").strip()
-        raise ValueError(f"Could not resolve {host} to IPv4 addresses: {reason or 'lookup failed'}")
-    try:
-        candidates = json.loads(Path(completed["log"]).read_text(encoding="utf-8"))
-    except (KeyError, OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not read IPv4 addresses for {host}: {exc}") from exc
+        try:
+            resolved = host_resolution.resolve(host, note=note)
+        except host_resolution.HostResolutionError as exc:
+            raise ValueError(
+                f"Could not resolve {host} to IPv4 addresses: {reason or 'lookup failed'}. {exc}"
+            ) from exc
+        # The lookup stage stays in the receipt, marked as recovered.
+        if resolved.fallback_address is not None:
+            completed["recovered"] = (
+                f"used {resolved.fallback_address}, the last known address of {host}"
+            )
+            return resolved.fallback_address
+        completed["recovered"] = f"a retried lookup resolved {host}"
+        candidates = list(resolved.addresses)
+    else:
+        try:
+            candidates = json.loads(Path(completed["log"]).read_text(encoding="utf-8"))
+        except (KeyError, OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read IPv4 addresses for {host}: {exc}") from exc
     attempted: set[str] = set()
     for peer in candidates:
         if not isinstance(peer, str) or peer in attempted:
@@ -416,6 +435,7 @@ def _reachable_canonical_peer(
         attempted.add(peer)
         try:
             with socket.create_connection((peer, 22), timeout=0.75):
+                host_resolution.remember(host, peer)
                 return peer
         except OSError:
             continue
@@ -665,6 +685,7 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
                 args.host,
                 dry_run=dry_run,
                 run_lookup=run_peer_lookup,
+                note=progress.raw_stream,
             )
             if results and results[-1].get("interrupted"):
                 return _result(
@@ -681,6 +702,11 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
                     "stderr": str(exc),
                     "stage": "Pi peer selection",
                 })
+            else:
+                # The failed lookup's receipt carries the actionable reason;
+                # a retry that resolved no reachable peer did not recover it.
+                results[-1]["stderr"] = str(exc)
+                results[-1].pop("recovered", None)
             state["current_stage"] = None
             if progress is not None:
                 progress.write(f"[fail] Pi peer selection: {exc}\n")
@@ -692,6 +718,9 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         if progress is not None:
             progress.write(f"[done] Pi peer selection peer={peer}\n")
             progress.flush()
+    if peer is None and not dry_run:
+        # Another .local name: its last known address when it does not resolve.
+        peer = host_resolution.resolve(args.host, note=progress.raw_stream).fallback_address
     ssh_options = _deploy_ssh_options(args.host, peer)
     rsync_ssh = "--rsh=" + shlex.join(["ssh", *ssh_options])
 
@@ -962,6 +991,7 @@ def status(args: argparse.Namespace) -> CommandResult:
         _remote_command(
             target,
             "systemctl is-active iii-system-daemon.service iii-runtime-api.service",
+            ssh_options=host_resolution.ssh_options(args.host),
         )
     )
     active = result["returncode"] == 0
@@ -1005,7 +1035,14 @@ def _result(
         state["current_stage"] = "final receipt"
     failed = next(
         (entry for entry in results if entry.get("interrupted")),
-        next((entry for entry in results if entry["returncode"] not in {0, None}), None),
+        next(
+            (
+                entry
+                for entry in results
+                if entry["returncode"] not in {0, None} and not entry.get("recovered")
+            ),
+            None,
+        ),
     )
     interrupted = bool(failed and failed.get("interrupted"))
     if interrupted_stage is None and interrupted:
