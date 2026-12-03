@@ -650,3 +650,128 @@ def test_host_provision_reaches_an_unresolved_name_at_its_last_known_address(
         "ansible_host": "192.168.10.71",
         "ansible_ssh_extra_args": "-o HostKeyAlias=pi.local",
     }
+
+
+_DEFERRED_SWITCH_OUTPUT = (
+    "TASK [Report the deferred Wi-Fi switch] ****\n"
+    'ok: [pi.local] => {\n    "msg": "III_WIFI_SWITCH_DEFERRED delay_seconds=15"\n}\n'
+)
+
+
+def _ansible_output_run(stdout: str, probe: str = "III_WIFI_SLOT_PRESENT\n"):
+    class Completed:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(command, **_kwargs):
+        completed = Completed()
+        completed.stdout = probe if command[0] == "ssh" else stdout
+        return completed
+
+    return fake_run
+
+
+def test_a_deferred_wifi_switch_names_the_new_network(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    psk_file = _passphrase_file(tmp_path / "private")
+    status, result, _ = _provision(
+        ["--profile", "real", "--wifi-ssid", TEST_SSID, "--wifi-psk-file", str(psk_file)],
+        monkeypatch,
+        run=_ansible_output_run(_DEFERRED_SWITCH_OUTPUT),
+    )
+    assert status == 0, result
+    assert result["outcome"] == "success"
+    assert [(f["code"], f["severity"]) for f in result["findings"]] == [
+        ("III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED", "info")
+    ]
+    note = result["findings"][0]["message"]
+    assert f"Wi-Fi network {TEST_SSID!r} about 15 s after this run" in note
+    assert "connect this computer to that network" in note
+    assert "pi.local" in note and "client list" in note
+    assert "fallback address belongs to the old network" in note
+    assert result["summary"].startswith("Developer host provisioning completed;")
+    assert note in result["summary"]
+
+
+def test_a_deferred_switch_to_the_stored_wifi_client_is_rendered_as_a_note(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    monkeypatch.setattr("iii.host.shutil.which", lambda _: "/usr/bin/ansible-playbook")
+    monkeypatch.setattr("iii.host.subprocess.run", _ansible_output_run(_DEFERRED_SWITCH_OUTPUT))
+    _ansible_through_run(monkeypatch)
+    output = StringIO()
+    assert main(["host", "provision", "--host", "pi.local", "--profile", "opti_track"], stdout=output) == 0
+    text = output.getvalue()
+    assert "Notes:" in text
+    assert "this profile's stored Wi-Fi network about 15 s after this run" in text
+    assert "[III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED]" in text
+
+
+def test_provisioning_without_a_deferred_switch_is_unchanged(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(
+        ["--profile", "opti_track"], monkeypatch, run=_ansible_output_run("PLAY RECAP\nok\n")
+    )
+    assert status == 0, result
+    assert result["findings"] == []
+    assert result["summary"] == (
+        "Developer host provisioning completed; the system daemon and the Runtime API were restarted."
+    )
+
+
+def test_a_failed_run_does_not_announce_a_wifi_switch(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+
+    def run(command, **_kwargs):
+        completed = _ansible_output_run(_DEFERRED_SWITCH_OUTPUT)(command)
+        if command[0] != "ssh":
+            completed.returncode = 2
+        return completed
+
+    status, result, _ = _provision(["--profile", "opti_track"], monkeypatch, run=run)
+    assert status != 0
+    assert [f["code"] for f in result["findings"]] == ["III_DEVELOPER_HOST_FAILED"]
+
+
+def test_ansible_runs_never_reuse_another_runs_ssh_control_master(monkeypatch, tmp_path):
+    """A ControlPersist master left by an interrupted run (or bound to the Pi's
+    old network) must never carry a later run: every run gets its own socket
+    directory, and its masters are closed and the directory removed after it."""
+    import sys
+    from iii import host
+
+    stale = tmp_path / ".ansible/cp"
+    stale.mkdir(parents=True)
+    monkeypatch.setenv("ANSIBLE_SSH_CONTROL_PATH_DIR", str(stale))
+    fake = tmp_path / "fake_ansible.py"
+    fake.write_text(
+        "import os, socket, sys\n"
+        "directory = os.environ['ANSIBLE_SSH_CONTROL_PATH_DIR']\n"
+        "print('CONTROL', directory)\n"
+        "master = socket.socket(socket.AF_UNIX)\n"
+        "master.bind(os.path.join(directory, '0123456789'))\n"
+        "open(os.path.join(directory, 'not-a-socket'), 'w').close()\n",
+        encoding="utf-8",
+    )
+    exits = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] == "ssh":
+            exits.append(list(command))
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr("iii.host.subprocess.run", run)
+    directories = []
+    for _ in range(2):
+        result = host._run_ansible([sys.executable, str(fake)], environment={}, stream=None)
+        assert result["returncode"] == 0, result
+        directories.append(Path(result["stdout"].split("CONTROL ", 1)[1].split()[0]))
+    first, second = directories
+    assert first != second and stale not in directories
+    assert all(not directory.exists() for directory in directories)
+    assert all(len(str(directory / "0123456789")) < 108 for directory in directories)
+    assert exits == [
+        ["ssh", "-o", f"ControlPath={directory / '0123456789'}", "-O", "exit", "iii-ansible-control"]
+        for directory in directories
+    ]

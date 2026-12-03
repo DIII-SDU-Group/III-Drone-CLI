@@ -335,8 +335,42 @@ def _run(
     }
 
 
+# The playbook's last task prints this when it deferred a Wi-Fi switch until
+# after the run (network_baseline): provisioning arrived over the Wi-Fi it changes.
+_WIFI_SWITCH_DEFERRED = re.compile(r"III_WIFI_SWITCH_DEFERRED delay_seconds=(\d+)")
 _ANSIBLE_PLAY = re.compile(r"^PLAY \[(.*)\]")
 _ANSIBLE_TASK = re.compile(r"^(?:TASK|RUNNING HANDLER) \[(.*)\]")
+
+
+def _ansible_control_directory() -> Path:
+    """A fresh, run-private directory for Ansible's SSH ControlMaster sockets.
+
+    ansible.cfg keeps SSH masters alive (ControlPersist) in ~/.ansible/cp by
+    default; a master left by an interrupted run, or by a run that switched the
+    Pi's network, stays bound to a dead address and a later run multiplexing
+    through it hangs. A socket path must stay under 108 bytes, so a long TMPDIR
+    falls back to /tmp.
+    """
+    parent = tempfile.gettempdir()
+    if len(parent) > 40 and os.access("/tmp", os.W_OK):
+        parent = "/tmp"
+    return Path(tempfile.mkdtemp(prefix="iii-ansible-cp-", dir=parent))
+
+
+def _close_ansible_control_directory(directory: Path) -> None:
+    """Stop the SSH masters this run left behind, then remove their directory."""
+
+    for entry in sorted(directory.iterdir()) if directory.is_dir() else ():
+        try:
+            if not stat.S_ISSOCK(entry.lstat().st_mode):
+                continue
+            subprocess.run(
+                ["ssh", "-o", f"ControlPath={entry}", "-O", "exit", "iii-ansible-control"],
+                check=False, capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 def _run_ansible(
@@ -355,11 +389,17 @@ def _run_ansible(
     child_environment = os.environ.copy()
     child_environment.update(environment)
     child_environment.update({"ANSIBLE_NOCOLOR": "1", "ANSIBLE_FORCE_COLOR": "0", "PYTHONUNBUFFERED": "1"})
+    control_directory = _ansible_control_directory()
+    child_environment["ANSIBLE_SSH_CONTROL_PATH_DIR"] = str(control_directory)
     progress = Progress(stream, clock=clock)
-    process = subprocess.Popen(
-        list(command), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        env=child_environment, bufsize=1,
-    )
+    try:
+        process = subprocess.Popen(
+            list(command), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=child_environment, bufsize=1,
+        )
+    except BaseException:
+        _close_ansible_control_directory(control_directory)
+        raise
     output: list[str] = []
     state = {"task": "starting", "since": clock(), "tasks": 0, "changed": 0, "failed": 0}
     started = clock()
@@ -396,6 +436,7 @@ def _run_ansible(
             process.kill()
         returncode = process.wait()
         reader.join(timeout=5)
+        _close_ansible_control_directory(control_directory)
     progress.line(f"Provisioning {'finished' if returncode == 0 else 'stopped'} after {_duration(clock() - started)}: "
                   f"{state['tasks']} tasks, {state['changed']} changed, {state['failed']} failed.")
     return {"command": list(command), "returncode": returncode, "stdout": "".join(output), "stderr": ""}
@@ -409,6 +450,7 @@ def _direct_result(
     success: str,
     failure: str,
     dry_run: bool = False,
+    notes: Sequence[Finding] = (),
 ) -> CommandResult:
     failed = result["returncode"] not in {0, None}
     preview = dry_run and not failed
@@ -434,7 +476,7 @@ def _direct_result(
         findings=(
             (Finding("III_DEVELOPER_HOST_FAILED", result["stderr"] or "remote command failed"),)
             if failed
-            else ()
+            else tuple(notes)
         ),
         payload_schema="iii.developer-host-command/v1",
         payload={"command": dict(result)},
@@ -556,16 +598,51 @@ def provision(args: argparse.Namespace) -> CommandResult:
         with tempfile.TemporaryDirectory(prefix="iii-wifi-") as private:
             variables = _write_wifi_variables(Path(private), wifi)
             result = run([*command, "-e", f"@{variables}"])
+    success = (
+        "Developer host provisioning completed; the system daemon and the "
+        "Runtime API were restarted."
+    )
+    notes: tuple[Finding, ...] = ()
+    switch = _deferred_wifi_switch(args, wifi, result)
+    if switch is not None:
+        success = f"{success} {switch}"
+        notes = (Finding("III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED", switch, severity="info"),)
     return _direct_result(
         command="iii host provision",
         target=target,
         result=result,
-        success=(
-            "Developer host provisioning completed; the system daemon and the "
-            "Runtime API were restarted."
-        ),
+        success=success,
+        notes=notes,
         failure="Developer host provisioning stopped; inspect the plain Ansible output.",
         dry_run=dry_run,
+    )
+
+
+def _deferred_wifi_switch(
+    args: argparse.Namespace, wifi: WifiRequest | None, result: Mapping[str, Any]
+) -> str | None:
+    """What a successful run that deferred the Pi's Wi-Fi switch means for the user."""
+
+    if result.get("returncode") != 0:
+        return None
+    match = _WIFI_SWITCH_DEFERRED.search(result.get("stdout") or "")
+    if match is None:
+        return None
+    delay = int(match[1])
+    name = args.host if str(args.host).endswith(".local") else "iii.local"
+    if getattr(args, "remove_wifi", False):
+        return (
+            f"The Pi leaves its Wi-Fi network about {delay} s after this run; reach it "
+            f"over the workstation USB-Ethernet link at {name}."
+        )
+    network = (
+        f"Wi-Fi network {wifi.ssid!r}" if wifi is not None
+        else "this profile's stored Wi-Fi network"
+    )
+    return (
+        f"The Pi switches to {network} about {delay} s after this run: connect this "
+        f"computer to that network and find the Pi at {name} or in that network's "
+        "client list (the remembered fallback address belongs to the old network)."
     )
 
 
