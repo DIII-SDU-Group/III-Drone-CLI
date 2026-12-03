@@ -521,6 +521,25 @@ def test_a_pull_the_daemon_stops_before_any_log_is_refused(monkeypatch, tmp_path
     assert result.summary == "PX4 log download refused: the aircraft is armed. Nothing was pulled."
 
 
+def test_a_pull_right_after_a_cut_asks_for_the_log_not_listed_yet(monkeypatch, tmp_path):
+    # Cut a moment ago: its PX4 log is not noted in the record yet; the daemon lists PX4 first.
+    flight = _complete_flight(tmp_path / "host", "2026-12-02_10-00-00Z", px4_state="pulled")
+    flight.meta["px4_logs"] = []
+    assert flight.px4_listing_pending and not flight.px4_on_px4
+    shutdown = _complete_flight(tmp_path / "other", "2026-12-02_11-00-00Z", px4_state="pulled")
+    shutdown.meta["px4_logs"] = []
+    shutdown.meta["end_reason"] = "shutdown"  # no disarm ended it: no PX4 log to wait for
+    assert not shutdown.px4_listing_pending
+    done = {"px4_log": {"state": "idle", "request": {"id": "9-1", "state": "done", "done": 1, "total": 1,
+                                                     "detail": "1 PX4 log(s) pulled"}}}
+    api = _Api({"ok": True, "result": {"request": {"id": "9-1", "state": "queued"}}}, [done])
+    _fake_host(monkeypatch, [flight, shutdown], api)
+
+    fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None)
+
+    assert api.requests == [[flight.id]]
+
+
 def test_the_report_warns_about_cut_off_missing_and_on_px4(tmp_path):
     flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z", px4_state="missing", cut_off=True)
     lines = fdc.flight_report(flight, tmp_path / flight.path, ["/tf", "/mission/status", "/fmu/out/vehicle_status_v1"])

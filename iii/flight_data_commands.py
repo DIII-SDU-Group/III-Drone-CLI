@@ -234,6 +234,15 @@ class Flight:
         """The flight's PX4 logs still only on PX4 (not downloaded to the host yet)."""
         return [e for e in self.px4_logs if px4_state(e) in ("on PX4", "downloading")]
 
+    @property
+    def px4_listing_pending(self) -> bool:
+        """Cut moments ago: the disarm closed a PX4 log the daemon has not listed yet.
+
+        Every cut is a disarm, and a disarm closes a PX4 log; the daemon notes
+        it in the flight a few seconds later (after PX4 lists it as closed).
+        """
+        return self.meta.get("end_reason") == "cut" and not self.px4_logs
+
     def length(self, now: float) -> float | None:
         if self.started is None:
             return None
@@ -1013,14 +1022,22 @@ def download_px4_logs(args: argparse.Namespace, flights: Sequence[Flight], progr
                       clock: Callable[[], float] = time.monotonic,
                       sleep: Callable[[float], None] = time.sleep) -> Px4Download:
     """Have the daemon download the flights' PX4 logs still on PX4, and follow it."""
-    wanted = [f.id for f in flights if not f.unknown and f.px4_on_px4]
+    # A flight cut moments ago has no PX4 log noted yet: the daemon lists PX4
+    # first, notes it and downloads it with the others.
+    wanted = [f.id for f in flights if not f.unknown and (f.px4_on_px4 or f.px4_listing_pending)]
     if not wanted:
         return Px4Download("none")
     if getattr(args, "skip_px4_download", False):
         return Px4Download("skipped", "--skip-px4-download: the PX4 logs stay on PX4")
     count = sum(len(f.px4_on_px4) for f in flights if f.id in wanted)
-    progress.line(f"Downloading {_plural(count, 'PX4 log')} of {_plural(len(wanted), 'flight')} from PX4 onto "
-                  f"{flight_data.where(args)} (arming is refused meanwhile).")
+    pending = sum(1 for f in flights if f.id in wanted and f.px4_listing_pending)
+    if count:
+        what = f"{_plural(count, 'PX4 log')} of {_plural(len(wanted) - pending, 'flight')}"
+        if pending:
+            what += f" and the PX4 log of {_plural(pending, 'flight')} that just ended"
+    else:
+        what = f"the PX4 log of {_plural(pending, 'flight')} that just ended"
+    progress.line(f"Downloading {what} from PX4 onto {flight_data.where(args)} (arming is refused meanwhile).")
     api = _api(args)
     try:
         reply = api.flight_data_px4_download(wanted)
