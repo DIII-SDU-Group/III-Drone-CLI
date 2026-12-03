@@ -471,7 +471,8 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
             vehicle += f"; held open ({str(flight['cut_hold']).replace('_', ' ')})"
         lines += [
             f"Flight:      {flight.get('id')} since {_clock(since)} UTC"
-            + (f" ({_duration(now - since.timestamp())})" if since else ""),
+            + (f" ({_duration(now - since.timestamp())})" if since else "")
+            + ("; clock not synchronized yet, renamed once it is" if flight.get("clock_synchronized") is False else ""),
             f"Vehicle:     {vehicle}",
             f"So far:      {_plural(int(flight.get('takeoffs') or 0), 'takeoff')}, "
             f"{_duration(float(flight.get('airborne_seconds') or 0))} airborne"
@@ -479,6 +480,21 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
         ]
     else:
         lines.append("Flight:      none open")
+    last_flight = state.get("last_flight") or {}
+    if last_flight:
+        started, ended = parse_time(last_flight.get("started_at")), parse_time(last_flight.get("ended_at"))
+        span = f"{_clock(started)}-{_clock(ended)} UTC" if started and ended else f"from {_clock(started)} UTC, cut off"
+        if last_flight.get("flown"):
+            what = (f"flown, {_plural(int(last_flight.get('takeoffs') or 0), 'takeoff')}, "
+                    f"{_duration(float(last_flight.get('airborne_seconds') or 0))} airborne")
+            if last_flight.get("missions"):
+                what += f", missions {', '.join(last_flight['missions'])}"
+        else:
+            what = "not flown"
+        logs = last_flight.get("px4_logs") or []
+        staged = sum(1 for entry in logs if entry.get("state") == "staged")
+        what += f"; PX4 logs {staged}" + (f" + {len(logs) - staged} downloading" if len(logs) > staged else "")
+        lines.append(f"Last flight: {last_flight.get('id')} {span}: {what}")
     recording = state.get("recording") or {}
     lines.append("Recording:   " + (f"active, {_size(int(recording.get('size_bytes') or 0))}, "
                                     f"{recording.get('topic_count') or 0} topics" if recording.get("active") else "off"))

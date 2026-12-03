@@ -157,9 +157,17 @@ def test_status_shows_the_download_and_the_flight():
         "auto_stop": {"enabled": True, "last": None},
         "storage": {"used_bytes": 5e9, "budget_bytes": 40e9, "free_bytes": 70e9},
     }
+    state["last_flight"] = {"id": "2026-12-02_12-00-00Z", "started_at": "2026-12-02T12:00:00Z",
+                            "ended_at": "2026-12-02T12:59:00Z", "end_reason": "cut", "flown": True, "takeoffs": 1,
+                            "airborne_seconds": 25, "missions": [],
+                            "px4_logs": [{"file": "2026-12-02_12-01-00Z.ulg", "size": 10, "state": "downloading"}]}
+    state["flight"]["clock_synchronized"] = False
     summary, lines, problems = fdc.render_status(state, NOW)
     text = "\n".join(lines)
     assert summary == "Flight 2026-12-02_13-00-00Z open; a PX4 log is downloading."
+    assert ("Last flight: 2026-12-02_12-00-00Z 12:00:00-12:59:00 UTC: flown, 1 takeoff, 25 s airborne; "
+            "PX4 logs 0 + 1 downloading") in text
+    assert "clock not synchronized yet" in text
     assert "downloading 2026-12-02_12-01-00Z.ulg" in text and "40%" in text and "20 s left" in text
     assert "III commands wait for it" in text and "3 older log(s) to back-fill" in text
     assert "5.0 GB of 40.0 GB" in text and problems == []
