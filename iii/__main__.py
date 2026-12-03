@@ -63,6 +63,7 @@ PROGRESS_STREAM_COMMANDS = {
     ("flight-data", "pull"),
     ("px4", "reboot"),
     ("flight-data", "clear"),
+    ("viz", "open"),
     ("viz", "play"),
     ("gc", "start"),
     ("gc", "restart"),

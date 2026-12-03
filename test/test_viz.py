@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -126,17 +127,43 @@ def workspace(tmp_path, monkeypatch):
     return root
 
 
+DATA = {"discovered": ["/tf", "/tf_static"], "received": {"/tf_static": 1}, "unsubscribed": [], "waited_sec": 0.4}
+NO_DATA = {"discovered": ["/tf", "/tf_static"], "received": {}, "unsubscribed": [], "waited_sec": 10.0}
+NOTHING = {"discovered": [], "received": {}, "unsubscribed": [], "waited_sec": 10.0}
+ROUTE = "192.0.2.10 via 192.168.0.1 dev wlp1s0 src 192.168.0.23 uid 1000 \\    cache \n"
+ADDRESSES = "3: wlp1s0    inet 192.168.0.23/24 brd 192.168.0.255 scope global dynamic wlp1s0\\       valid_lft 3473sec\n"
+
+
 class _Runner:
-    def __init__(self, x_status=0):
-        self.commands, self.x_status = [], x_status
+    def __init__(self, x_status=0, probe=DATA, ufw="active"):
+        self.commands, self.x_status, self.probe, self.ufw = [], x_status, probe, ufw
 
     def __call__(self, command, **kwargs):
+        import json
+
         self.commands.append(list(command))
         if command[:2] == ["docker", "ps"]:
             return subprocess.CompletedProcess(command, 0, "abc123\n", "")
         if "-d" not in command and "XOpenDisplay" in command[-1]:
             return subprocess.CompletedProcess(command, self.x_status, "", "")
+        if command[0] == "docker" and "iii_viz_data_check" in command[-1]:
+            assert kwargs.get("timeout")
+            out = "" if self.probe is None else viz.PROBE_MARKER + json.dumps(self.probe) + "\n"
+            return subprocess.CompletedProcess(command, 0 if out else 1, out, "" if out else "rclpy failed")
+        if command[:4] == ["ip", "-o", "-4", "route"]:
+            return subprocess.CompletedProcess(command, 0, ROUTE, "")
+        if command[:4] == ["ip", "-o", "-4", "addr"]:
+            return subprocess.CompletedProcess(command, 0, ADDRESSES, "")
+        if command[:2] == ["systemctl", "is-active"]:
+            return subprocess.CompletedProcess(command, 0 if self.ufw == "active" else 3, self.ufw + "\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
+
+    def launch(self):
+        return [command for command in self.commands if command[:3] == ["docker", "exec", "-d"]][-1]
+
+    def probes(self):
+        return [command for command in self.commands
+                if command[0] == "docker" and "iii_viz_data_check" in command[-1]]
 
 
 def _args(**values):
@@ -150,7 +177,7 @@ def test_open_starts_rviz_detached_in_the_visualization_domain(workspace):
     runner = _Runner()
     result = viz.open_(_args(viz_profile="perception"), runner=runner)
     assert result.outcome is Outcome.SUCCESS, result
-    launch = runner.commands[-1]
+    launch = runner.launch()
     assert launch[:3] == ["docker", "exec", "-d"] and "abc123" in launch
     assert "DISPLAY=:0" in launch
     script = launch[-1]
@@ -165,10 +192,10 @@ def test_open_starts_rviz_detached_in_the_visualization_domain(workspace):
 def test_open_with_an_explicit_peer_a_sim_target_and_refusals(workspace):
     runner = _Runner()
     viz.open_(_args(viz_profile="flight", peer="10.0.0.7"), runner=runner)
-    assert "ROS_STATIC_PEERS=10.0.0.7" in runner.commands[-1][-1]
+    assert "ROS_STATIC_PEERS=10.0.0.7" in runner.launch()[-1]
     runner = _Runner()
     viz.open_(_args(viz_profile="flight", runtime_target="sim"), runner=runner)
-    assert "ROS_STATIC_PEERS=''" in runner.commands[-1][-1]
+    assert "ROS_STATIC_PEERS=''" in runner.launch()[-1]
 
     no_display = viz.open_(_args(viz_profile="flight", _iii_environment={}), runner=_Runner())
     assert no_display.code == "III_VIZ_NO_DISPLAY"
@@ -193,7 +220,183 @@ def test_open_passes_this_sessions_x_cookie(workspace, tmp_path):
                                                              "III_RUNTIME_TARGET": "sim"}), runner=runner)
     copied = workspace / ".cache/iii/viz/Xauthority"
     assert copied.read_bytes() == b"MIT-MAGIC" and (copied.stat().st_mode & 0o777) == 0o600
-    assert "XAUTHORITY=/home/iii/ws/.cache/iii/viz/Xauthority" in runner.commands[-1]
+    assert "XAUTHORITY=/home/iii/ws/.cache/iii/viz/Xauthority" in runner.launch()
+
+
+# ------------------------------------------- data check after RViz starts
+
+
+def test_fastdds_port_range_follows_the_rtps_port_mapping():
+    assert viz.fastdds_port_range(0) == (7400, 7649)
+    assert viz.fastdds_port_range(42) == (17900, 18149)
+    assert viz.fastdds_port_range(43) == (18150, 18399)  # the ufw rule of 2026-12-03
+    assert viz.fastdds_port_range(44) == (18400, 18649)
+    with pytest.raises(ValueError):
+        viz.fastdds_port_range(232)  # would end past UDP port 65535
+    assert viz.fastdds_port_range(231)[1] <= 65535
+    assert viz.firewall_command(43, "192.168.0.0/24") == (
+        "sudo ufw allow proto udp from 192.168.0.0/24 to any port 18150:18399 comment 'iii viz domain 43'"
+    )
+
+
+def test_the_laptops_network_toward_the_pi():
+    assert viz.parse_route_source(ROUTE) == ("192.168.0.23", "wlp1s0")
+    assert viz.parse_route_source("10.0.0.7 dev eth0 src 10.0.0.2 uid 1000") == ("10.0.0.2", "eth0")
+    assert viz.parse_route_source("") == (None, None)
+    assert viz.network_of("192.168.0.23", ADDRESSES) == "192.168.0.0/24"
+    assert viz.network_of("10.1.2.3", "2: eth0    inet 10.1.2.3/16 brd 10.1.255.255 scope global eth0") == "10.1.0.0/16"
+    assert viz.network_of("192.168.7.9", "") == "192.168.7.0/24"  # not listed: assume /24
+    assert viz.local_network("192.0.2.10", _Runner()) == ("192.168.0.23", "192.168.0.0/24")
+    assert viz.local_network(None, _Runner()) == (None, None)
+
+
+def test_ufw_counts_only_when_its_service_runs_and_it_is_enabled(tmp_path):
+    enabled, disabled = tmp_path / "on.conf", tmp_path / "off.conf"
+    enabled.write_text("# comment\nENABLED=yes\nLOGLEVEL=low\n")
+    disabled.write_text("ENABLED=no\n")
+    assert viz.ufw_enabled(_Runner(ufw="active"), enabled) is True
+    assert viz.ufw_enabled(_Runner(ufw="active"), disabled) is False
+    assert viz.ufw_enabled(_Runner(ufw="active"), tmp_path / "unreadable") is True
+    assert viz.ufw_enabled(_Runner(ufw="inactive"), enabled) is False
+
+    def no_systemctl(command, **kwargs):
+        raise FileNotFoundError(command[0])
+
+    assert viz.ufw_enabled(no_systemctl, enabled) is None
+
+
+def _assess(report, **overrides):
+    values = dict(profile_name="perception", domain=43, peer="192.168.0.10", network="192.168.0.0/24",
+                  ufw=True, timeout=10.0)
+    values.update(overrides)
+    return viz.assess_data_check(report, **values)
+
+
+def test_data_arriving_is_a_success():
+    check = _assess(DATA)
+    assert check["status"] == "data" and check["outcome"] is Outcome.SUCCESS and check["code"] == "III_VIZ_OPENED"
+    assert not check["findings"] and "/tf_static" in check["line"] and check["firewall_command"] is None
+    assert check["next_actions"][0].command == ("iii", "viz", "stop")
+
+
+def test_discovered_without_data_points_at_inbound_udp_and_prints_the_ufw_rule():
+    check = _assess(NO_DATA)
+    assert check["status"] == "no_data" and check["outcome"] is Outcome.WARNING
+    assert check["code"] == "III_VIZ_NO_DATA"
+    (finding,) = check["findings"]
+    assert finding.code == "III_VIZ_NO_DATA" and finding.severity == "warning"
+    assert "inbound UDP from the Pi (192.168.0.10) is likely blocked" in finding.message
+    assert "(ufw is active)" in finding.message and "UDP 18150-18399" in finding.message
+    allow = check["next_actions"][0]
+    assert allow.shell_command == (
+        "sudo ufw allow proto udp from 192.168.0.0/24 to any port 18150:18399 comment 'iii viz domain 43'"
+    )
+    assert allow.mutating and allow.reason.startswith("Accept the Pi") and "run it yourself" in allow.reason
+    assert check["firewall_command"] == allow.shell_command
+    assert check["port_range"] == [18150, 18399] and check["discovered"] == ["/tf", "/tf_static"]
+    # Another visualization domain, another port block.
+    assert "port 18400:18649" in _assess(NO_DATA, domain=44)["firewall_command"]
+    # Unknown ufw state: the same hint without the ufw claim; unknown network: a placeholder.
+    unknown = _assess(NO_DATA, ufw=None, network=None)
+    assert "(ufw is active)" not in unknown["findings"][0].message
+    assert "'<network>/24'" in unknown["next_actions"][0].shell_command
+    # ufw inactive: no ufw rule, look elsewhere.
+    inactive = _assess(NO_DATA, ufw=False)
+    assert inactive["code"] == "III_VIZ_NO_DATA" and "ufw is not active" in inactive["findings"][0].message
+    assert all(action.command[0] != "sudo" for action in inactive["next_actions"])
+    # SIM (no peer): no firewall involved.
+    sim = _assess(NO_DATA, peer=None, network=None, ufw=None)
+    assert sim["code"] == "III_VIZ_NO_DATA" and sim["firewall_command"] is None
+    assert "stack publishes them" in sim["findings"][0].message
+
+
+def test_nothing_discovered_names_forwarding_network_and_domain():
+    check = _assess(NOTHING, ufw=False)
+    assert check["status"] == "nothing_discovered" and check["code"] == "III_VIZ_NOTHING_DISCOVERED"
+    assert check["outcome"] is Outcome.WARNING
+    message = check["findings"][0].message
+    assert "forwarding is off on the Pi" in message and "not on the Pi's network" in message
+    assert "III_VIZ_DOMAIN_ID" in message and "likely blocked" not in message
+    commands = [action.command for action in check["next_actions"]]
+    assert ("iii", "viz", "status") in commands and ("iii", "viz", "start", "perception") in commands
+    assert all(command[0] != "sudo" for command in commands)
+    with_ufw = _assess(NOTHING)
+    assert "ufw is active here" in with_ufw["findings"][0].message
+    assert with_ufw["next_actions"][-1].command[:2] == ("sudo", "ufw")
+    assert with_ufw["next_actions"][-1].reason.startswith("If forwarding is on: accept the Pi")
+
+
+def test_a_failed_check_is_a_warning_not_a_refusal():
+    check = _assess(None, failure="the check ended with status 1: rclpy failed")
+    assert check["status"] == "check_failed" and check["code"] == "III_VIZ_CHECK_FAILED"
+    assert check["outcome"] is Outcome.WARNING and "rclpy failed" in check["findings"][0].message
+
+
+def test_probe_output_parsing():
+    assert viz.parse_probe_output("noise\n" + viz.PROBE_MARKER + '{"discovered": [], "received": {}}\n') == {
+        "discovered": [], "received": {}}
+    assert viz.parse_probe_output("no report") is None
+    assert viz.parse_probe_output(viz.PROBE_MARKER + "{broken") is None
+
+
+def test_open_checks_that_data_arrives_in_the_visualization_domain(workspace):
+    runner = _Runner(probe=DATA)
+    result = viz.open_(_args(viz_profile="flight", check_timeout=7.0), runner=runner)
+    assert result.outcome is Outcome.SUCCESS and result.code == "III_VIZ_OPENED", result
+    (probe,) = runner.probes()
+    script = probe[-1]
+    # The same domain and discovery as RViz, after RViz started.
+    assert runner.commands.index(probe) > runner.commands.index(runner.launch())
+    assert "ROS_DOMAIN_ID=43" in script and "ROS_STATIC_PEERS=192.0.2.10" in script
+    assert "ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET" in script and "-d" not in probe[:3]
+    assert '"name": "/tf_static"' in script and '"durability": "transient_local"' in script
+    assert script.rstrip().endswith(" 7")
+    assert result.payload["data_check"]["status"] == "data"
+    assert "Data check: messages arrive" in result.payload["display"]
+    # Data arrived: neither the route nor ufw is looked at.
+    assert not any(command[0] in {"ip", "systemctl"} for command in runner.commands)
+
+
+def test_open_warns_when_topics_are_discovered_but_no_data_arrives(workspace, monkeypatch):
+    monkeypatch.setattr(viz, "ufw_enabled", lambda runner: True)
+    runner = _Runner(probe=NO_DATA)
+    result = viz.open_(_args(viz_profile="perception"), runner=runner)
+    assert result.outcome is Outcome.WARNING and result.code == "III_VIZ_NO_DATA"
+    assert result.exit_code == 10
+    check = result.payload["data_check"]
+    assert check["network"] == "192.168.0.0/24" and check["ufw_enabled"] is True
+    assert check["firewall_command"].endswith("port 18150:18399 comment 'iii viz domain 43'")
+    human = result.render_human()
+    assert "Warnings:" in human and "[III_VIZ_NO_DATA]" in human
+    assert "  sudo ufw allow proto udp from 192.168.0.0/24 to any port 18150:18399" in human
+    data = json.loads(result.render_json())
+    assert data["code"] == "III_VIZ_NO_DATA" and data["payload"]["data_check"]["port_range"] == [18150, 18399]
+    assert data["next_actions"][0]["command"][:2] == ["sudo", "ufw"]
+
+
+def test_open_without_a_check_or_with_a_failing_one(workspace):
+    runner = _Runner()
+    result = viz.open_(_args(viz_profile="flight", no_check=True), runner=runner)
+    assert result.outcome is Outcome.SUCCESS and not runner.probes()
+    assert result.payload["data_check"] == {"status": "skipped"}
+    failed = viz.open_(_args(viz_profile="flight"), runner=_Runner(probe=None))
+    assert failed.outcome is Outcome.WARNING and failed.code == "III_VIZ_CHECK_FAILED"
+    assert "rclpy failed" in failed.findings[0].message
+
+    def hangs(command, **kwargs):
+        if command[0] == "docker" and "iii_viz_data_check" in command[-1]:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return _Runner()(command, **kwargs)
+
+    assert viz.open_(_args(viz_profile="flight"), runner=hangs).code == "III_VIZ_CHECK_FAILED"
+
+
+def test_open_parses_its_check_options():
+    args = build_parser().parse_args(["viz", "open", "flight"])
+    assert args.check_timeout == viz.DEFAULT_CHECK_TIMEOUT_SEC and not args.no_check
+    args = build_parser().parse_args(["viz", "open", "flight", "--check-timeout", "4", "--no-check"])
+    assert args.check_timeout == 4.0 and args.no_check
+
 
 
 def _metadata(topics):
@@ -269,8 +472,7 @@ def test_play_replays_each_bag_folder_in_order_with_the_profile_topics(workspace
     result = viz.play(args, runner=runner, popen=popen)
     assert result.outcome is Outcome.SUCCESS, result
     # RViz first, detached, in the local playback domain on sim time.
-    rviz = runner.commands[-1]
-    assert rviz[:3] == ["docker", "exec", "-d"]
+    rviz = runner.launch()
     assert "ROS_DOMAIN_ID=44" in rviz[-1] and "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST" in rviz[-1]
     assert "use_sim_time:=true" in rviz[-1] and "rviz/flight.rviz" in rviz[-1]
     command = started[0].command
@@ -376,3 +578,60 @@ def test_play_a_generated_mcap_flight_in_the_devcontainer(tmp_path, monkeypatch)
     tf, static, other = map(int, counts[-1].split()[1:])
     assert tf >= 150, output  # 2 x 100 recorded at 50 Hz
     assert static >= 1 and other == 0, output
+
+
+PUBLISHER = """
+import sys, time, rclpy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from tf2_msgs.msg import TFMessage
+from geometry_msgs.msg import TransformStamped
+rclpy.init(); node = rclpy.create_node("viz_check_test_publisher")
+static = node.create_publisher(TFMessage, "/tf_static",
+    QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
+silent = node.create_publisher(TFMessage, "/tf", 100)  # discovered, never publishes
+if sys.argv[1] == "data":
+    t = TransformStamped(); t.header.frame_id = "world"; t.child_frame_id = "drone"
+    static.publish(TFMessage(transforms=[t]))
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    rclpy.spin_once(node, timeout_sec=0.1)
+"""
+
+
+@pytest.mark.parametrize("mode", ["data", "silent", "absent"])
+def test_the_data_check_in_the_devcontainer(mode):
+    """The real check in the devcontainer against a stand-in publisher in a spare
+    domain: a latched /tf_static arrives; a publisher that never publishes is
+    discovered without data; no publisher is nothing discovered."""
+    container = _container()
+    if container is None:
+        pytest.skip("the workspace devcontainer is not running")
+    domain = 46
+    topics = [{"name": "/tf", "type": "tf2_msgs/msg/TFMessage", "reliability": "reliable",
+               "durability": "volatile", "depth": 100},
+              {"name": "/tf_static", "type": "tf2_msgs/msg/TFMessage", "reliability": "reliable",
+               "durability": "transient_local", "depth": 10}]
+    publisher = None
+    if mode != "absent":
+        publisher = subprocess.Popen(
+            ["docker", "exec", "--user", "iii", container, "bash", "-lc",
+             f"source /opt/ros/jazzy/setup.bash; export ROS_DOMAIN_ID={domain} ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET "
+             "RMW_IMPLEMENTATION=rmw_fastrtps_cpp; exec python3 -c " + subprocess.list2cmdline([PUBLISHER]) + f" {mode}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+    try:
+        report, failure = viz.run_probe(container, topics, domain=domain, peer=None, timeout=6.0)
+    finally:
+        if publisher is not None:
+            subprocess.run(["docker", "exec", container, "pkill", "-f", "viz_check_test_publisher"],
+                           capture_output=True)
+            publisher.wait(timeout=10)
+    assert report is not None, failure
+    check = viz.assess_data_check(report, profile_name="flight", domain=domain, peer=None, network=None,
+                                  ufw=None, timeout=6.0)
+    expected = {"data": "data", "silent": "no_data", "absent": "nothing_discovered"}[mode]
+    assert check["status"] == expected, report
+    if mode == "data":
+        assert report["received"] == {"/tf_static": 1}
+    if mode == "silent":
+        assert set(report["discovered"]) == {"/tf", "/tf_static"} and not report["received"]

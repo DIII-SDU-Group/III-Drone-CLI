@@ -14,6 +14,7 @@ loaded from the checkout.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import importlib
 import os
 from pathlib import Path
@@ -366,6 +367,273 @@ def _peer_address(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[str
     return None, f"multicast discovery only ({host} does not resolve)"
 
 
+# ------------------------------------------------------------ data check
+#
+# RViz lists a topic as soon as discovery sees its publisher, but the data
+# itself may never arrive: a firewall on the laptop (ufw) that drops inbound
+# UDP from the Pi lets the laptop's own discovery out and keeps the Pi's
+# traffic out (2026-12-03). After RViz starts, ``iii viz open`` subscribes
+# in the visualization domain with the same discovery settings and waits for
+# one message of the profile's topics.
+
+DEFAULT_CHECK_TIMEOUT_SEC = 10.0
+PROBE_MARKER = "III_VIZ_PROBE "
+
+# Runs in the devcontainer: one participant in the visualization domain that
+# subscribes to the profile's topics with their QoS (serialized, never
+# decoded) until a message arrives or the time is up, then prints one JSON line.
+_PROBE = r"""
+import json, sys, time
+topics, timeout = json.loads(sys.argv[1]), float(sys.argv[2])
+import rclpy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rosidl_runtime_py.utilities import get_message
+rclpy.init()
+node = rclpy.create_node("iii_viz_data_check")
+received, unsubscribed = {}, []
+def count(name):
+    return lambda message: received.__setitem__(name, received.get(name, 0) + 1)
+for topic in topics:
+    try:
+        message_type = get_message(topic["type"])
+    except Exception:
+        unsubscribed.append(topic["name"])
+        continue
+    reliable = topic["reliability"] == "reliable"
+    latched = topic["durability"] == "transient_local"
+    qos = QoSProfile(
+        history=HistoryPolicy.KEEP_LAST, depth=topic["depth"],
+        reliability=ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL if latched else DurabilityPolicy.VOLATILE,
+    )
+    node.create_subscription(message_type, topic["name"], count(topic["name"]), qos, raw=True)
+discovered = set()
+def discover():
+    for topic in topics:
+        if topic["name"] not in discovered and node.count_publishers(topic["name"]) > 0:
+            discovered.add(topic["name"])
+start = time.monotonic()
+while time.monotonic() - start < timeout and not received:
+    rclpy.spin_once(node, timeout_sec=0.1)
+    discover()
+discover()
+print("III_VIZ_PROBE " + json.dumps({
+    "discovered": sorted(discovered), "received": received, "unsubscribed": unsubscribed,
+    "waited_sec": round(time.monotonic() - start, 1),
+}), flush=True)
+node.destroy_node()
+rclpy.try_shutdown()
+"""
+
+
+def fastdds_port_range(domain: int) -> tuple[int, int]:
+    """The UDP ports Fast DDS uses in a domain: 7400 + 250 * domain, 250 ports.
+
+    The RTPS port mapping (PB 7400, DG 250): discovery multicast d0 = 0,
+    discovery unicast d1 = 10 and user unicast d3 = 11 plus 2 per
+    participant all fall in the domain's block of 250.
+    """
+    if not 0 <= domain <= 231:  # the block must end below UDP port 65536
+        raise ValueError(f"domain {domain} has no Fast DDS port block (0..231)")
+    first = 7400 + 250 * domain
+    return first, first + 249
+
+
+def firewall_argv(domain: int, network: str | None) -> tuple[str, ...]:
+    """The ufw rule that lets the runtime host's visualization traffic in (for the operator to run)."""
+    first, last = fastdds_port_range(domain)
+    return ("sudo", "ufw", "allow", "proto", "udp", "from", network or "<network>/24", "to", "any",
+            "port", f"{first}:{last}", "comment", f"iii viz domain {domain}")
+
+
+def firewall_command(domain: int, network: str | None) -> str:
+    return shlex.join(firewall_argv(domain, network))
+
+
+def parse_route_source(route_output: str) -> tuple[str | None, str | None]:
+    """(source address, device) from ``ip -o -4 route get <peer>``."""
+    words = route_output.split()
+    source = device = None
+    for key, value in zip(words, words[1:]):
+        if key == "src" and source is None:
+            source = value
+        elif key == "dev" and device is None:
+            device = value
+    return source, device
+
+
+def network_of(address: str, addr_output: str) -> str:
+    """The network (CIDR) of ``address`` from ``ip -o -4 addr show``; /24 when not listed."""
+    import ipaddress
+
+    for word in addr_output.split():
+        if "/" in word and word.split("/", 1)[0] == address:
+            try:
+                return str(ipaddress.ip_interface(word).network)
+            except ValueError:
+                break
+    return str(ipaddress.ip_network(f"{address}/24", strict=False))
+
+
+def local_network(peer: str | None, runner: Runner = _run) -> tuple[str | None, str | None]:
+    """This computer's address and network on the interface that reaches ``peer``."""
+    if not peer:
+        return None, None
+    try:
+        route = runner(["ip", "-o", "-4", "route", "get", peer])
+        source, device = parse_route_source(route.stdout or "") if not route.returncode else (None, None)
+        if not source:
+            return None, None
+        addresses = runner(["ip", "-o", "-4", "addr", "show"] + (["dev", device] if device else []))
+        return source, network_of(source, "" if addresses.returncode else (addresses.stdout or ""))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+
+
+def ufw_enabled(runner: Runner = _run, config: Path = Path("/etc/ufw/ufw.conf")) -> bool | None:
+    """Whether ufw filters here (its service is active and it is enabled); None when unknown. No root."""
+    try:
+        active = runner(["systemctl", "is-active", "ufw"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if (active.stdout or "").strip() != "active":
+        return False if (active.stdout or "").strip() else None
+    try:
+        settings = config.read_text(encoding="utf-8")
+    except OSError:
+        return True  # the service runs; whether it filters is not readable
+    for line in settings.splitlines():
+        if line.strip().startswith("ENABLED="):
+            return line.split("=", 1)[1].strip().strip("'\"").lower() == "yes"
+    return True
+
+
+def probe_topics(profile) -> list[dict[str, Any]]:
+    return [
+        {"name": topic.name, "type": topic.type, "reliability": topic.qos.reliability,
+         "durability": topic.qos.durability, "depth": topic.qos.depth}
+        for topic in profile.topics
+    ]
+
+
+def parse_probe_output(output: str) -> dict[str, Any] | None:
+    import json
+
+    for line in reversed((output or "").splitlines()):
+        if line.startswith(PROBE_MARKER):
+            try:
+                value = json.loads(line[len(PROBE_MARKER):])
+            except ValueError:
+                return None
+            return value if isinstance(value, dict) else None
+    return None
+
+
+def run_probe(
+    container: str,
+    topics: Sequence[Mapping[str, Any]],
+    *,
+    domain: int,
+    peer: str | None,
+    timeout: float,
+    runner: Runner = _run,
+) -> tuple[dict[str, Any] | None, str]:
+    """Runs the data check in the container; (its report or None, the reason when None)."""
+    import json
+
+    script = (
+        _ros_exports(domain, "SUBNET", peer)
+        + "exec python3 -c " + shlex.quote(_PROBE) + " "
+        + shlex.quote(json.dumps(list(topics))) + " " + shlex.quote(f"{timeout:g}")
+    )
+    try:
+        completed = runner(_exec(container, script, {}), timeout=timeout + 30)
+    except subprocess.TimeoutExpired:
+        return None, f"the check did not finish within {timeout + 30:g} s"
+    report = parse_probe_output(completed.stdout or "")
+    if report is None:
+        tail = " ".join(((completed.stderr or "") + (completed.stdout or "")).strip().splitlines()[-3:])
+        return None, f"the check ended with status {completed.returncode}" + (f": {tail}" if tail else "")
+    return report, ""
+
+
+def assess_data_check(
+    report: Mapping[str, Any] | None,
+    *,
+    profile_name: str,
+    domain: int,
+    peer: str | None,
+    network: str | None,
+    ufw: bool | None,
+    timeout: float,
+    failure: str = "",
+) -> dict[str, Any]:
+    """What the data check means: status, outcome, code, a line, findings and next steps.
+
+    ``status`` is ``data`` (a message arrived), ``no_data`` (the profile's
+    topics are discovered, nothing arrives: inbound UDP from the runtime host
+    is likely blocked), ``nothing_discovered`` or ``check_failed``.
+    """
+    first, last = fastdds_port_range(domain)
+    ports = f"UDP {first}-{last}"
+    remote = peer is not None
+    command = firewall_command(domain, network) if remote else None
+    base = {"domain": domain, "port_range": [first, last], "peer": peer, "network": network,
+            "ufw_enabled": ufw, "firewall_command": command, "timeout_sec": timeout}
+    status_action = NextAction(("iii", "viz", "status"), "See whether and what the Pi forwards.")
+    start = NextAction(("iii", "viz", "start", profile_name), "Forward the profile on the Pi.")
+    allow_reason = (f"accept the Pi's visualization traffic (domain {domain}, {ports}) from "
+                    f"{network or 'the Pi network'}; run it yourself, once per network.")
+    allow = NextAction(firewall_argv(domain, network), allow_reason[0].upper() + allow_reason[1:],
+                       mutating=True) if remote else None
+
+    def verdict(status: str, code: str, line: str, message: str, actions: Sequence[NextAction]) -> dict:
+        return {**base, "status": status, "outcome": Outcome.WARNING, "code": code, "line": line,
+                "findings": (Finding(code, message, severity="warning"),), "next_actions": tuple(actions)}
+
+    if report is None:
+        message = f"Could not check that data arrives: {failure or 'no report'}."
+        return {**verdict("check_failed", "III_VIZ_CHECK_FAILED", "Data check: not done", message, ()),
+                "firewall_command": None}
+    discovered = list(report.get("discovered") or [])
+    received = {str(k): int(v) for k, v in (report.get("received") or {}).items()}
+    base.update(discovered=discovered, received=received, waited_sec=report.get("waited_sec"))
+    if received:
+        return {**base, "firewall_command": None, "status": "data", "outcome": Outcome.SUCCESS,
+                "code": "III_VIZ_OPENED",
+                "line": f"Data check: messages arrive in domain {domain} ({', '.join(sorted(received))})",
+                "findings": (), "next_actions": (NextAction(("iii", "viz", "stop"), "Stop forwarding before flight."),)}
+    if discovered:
+        line = (f"Data check: {len(discovered)} of the profile's topics discovered, "
+                f"no message within {timeout:g} s")
+        seen = f"The profile's topics are discovered ({len(discovered)}) but no message arrived within {timeout:g} s"
+        if not remote:
+            message = f"{seen}: check that the stack publishes them (iii system status)."
+            return verdict("no_data", "III_VIZ_NO_DATA", line, message, (status_action,))
+        if ufw is False:
+            message = (f"{seen}: ufw is not active here, so check other firewalls on this computer "
+                       f"({ports} from {peer}) and that the stack publishes the topics on the Pi "
+                       "(iii system status).")
+            return verdict("no_data", "III_VIZ_NO_DATA", line, message, (status_action,))
+        message = (f"{seen}: inbound UDP from the Pi ({peer}) is likely blocked on this computer"
+                   + (" (ufw is active)" if ufw else "")
+                   + f". Allow the visualization domain {domain}'s ports ({ports}) from "
+                   f"{network or 'the Pi network'} (Next).")
+        return verdict("no_data", "III_VIZ_NO_DATA", line, message, (allow, status_action))
+    line = f"Data check: no topic of the profile discovered within {timeout:g} s"
+    if not remote:
+        message = f"No topic of the profile was discovered in domain {domain}: forwarding is off."
+        return verdict("nothing_discovered", "III_VIZ_NOTHING_DISCOVERED", line, message, (start, status_action))
+    message = (f"No topic of the profile was discovered in domain {domain} within {timeout:g} s: forwarding "
+               f"is off on the Pi, this computer is not on the Pi's network, {peer} is not the Pi's address "
+               "(--peer), or the Pi's visualization domain differs (III_VIZ_DOMAIN_ID, iii viz status)"
+               + (f"; ufw is active here and may also drop the Pi's discovery ({ports})." if ufw else "."))
+    actions = [status_action, start]
+    if ufw and allow is not None:
+        actions.append(replace(allow, reason=f"If forwarding is on: {allow_reason}"))
+    return verdict("nothing_discovered", "III_VIZ_NOTHING_DISCOVERED", line, message, actions)
+
+
 def _failure(action: str, exc: VizError) -> CommandResult:
     return _result(
         action, Outcome.REJECTED, exc.code, f"iii viz {action}: {exc}",
@@ -389,6 +657,7 @@ def _ground_setup(action: str, profile_name: str, env: Mapping[str, str]):
 
 def open_(args: argparse.Namespace, *, runner: Runner = _run) -> CommandResult:
     env = _env(args)
+    progress = getattr(args, "_iii_progress_stream", None)
     try:
         workspace, module, profile = _ground_setup("open", args.viz_profile, env)
         domain = module.viz_domain_id(env)
@@ -401,17 +670,48 @@ def open_(args: argparse.Namespace, *, runner: Runner = _run) -> CommandResult:
         )
     except VizError as exc:
         return _failure("open", exc)
-    display = "\n".join([
+    lines = [
         f"RViz: profile {profile.name}, visualization domain {domain}, {discovery_note}",
         f"  configuration {profile.rviz}",
         f"  log in the devcontainer: {log}",
-        "Nothing shows until the Pi forwards it: iii viz start " + profile.name,
-    ])
+    ]
+    payload: dict[str, Any] = {"profile": profile.name, "domain": domain, "peer": peer,
+                               "container": container, "log": log}
+    if getattr(args, "no_check", False):
+        lines.append("Nothing shows until the Pi forwards it: iii viz start " + profile.name)
+        payload["data_check"] = {"status": "skipped"}
+        return _result(
+            "open", Outcome.SUCCESS, "III_VIZ_OPENED", f"RViz opened for profile {profile.name}.",
+            display="\n".join(lines),
+            next_actions=(NextAction(("iii", "viz", "start", profile.name), "Forward the profile on the Pi."),),
+            payload=payload,
+        )
+    timeout = float(getattr(args, "check_timeout", None) or DEFAULT_CHECK_TIMEOUT_SEC)
+    if progress is not None:
+        progress.write(f"RViz started; checking that the profile's data arrives (up to {timeout:g} s)...\n")
+        progress.flush()
+    report, failure = run_probe(container, probe_topics(profile), domain=domain, peer=peer,
+                                timeout=timeout, runner=runner)
+    network = None
+    ufw = None
+    if report is not None and not report.get("received") and peer is not None:
+        _source, network = local_network(peer, runner)
+        ufw = ufw_enabled(runner)
+    check = assess_data_check(report, profile_name=profile.name, domain=domain, peer=peer, network=network,
+                              ufw=ufw, timeout=timeout, failure=failure)
+    lines.append(check["line"])
+    payload["data_check"] = {key: value for key, value in check.items()
+                             if key not in {"outcome", "code", "line", "findings", "next_actions"}}
+    if check["status"] == "data":
+        summary = f"RViz opened for profile {profile.name}; data arrives."
+    elif check["status"] == "check_failed":
+        summary = f"RViz opened for profile {profile.name}; whether data arrives was not checked."
+    else:
+        summary = f"RViz opened for profile {profile.name}, but no data arrives."
     return _result(
-        "open", Outcome.SUCCESS, "III_VIZ_OPENED", f"RViz opened for profile {profile.name}.",
-        display=display,
-        next_actions=(NextAction(("iii", "viz", "start", profile.name), "Forward the profile on the Pi."),),
-        payload={"profile": profile.name, "domain": domain, "peer": peer, "container": container, "log": log},
+        "open", check["outcome"], check["code"], summary, display="\n".join(lines),
+        findings=check["findings"], next_actions=check["next_actions"], payload=payload,
+        terminal="RViz shows the forwarded topics.",
     )
 
 
@@ -634,6 +934,13 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     open_parser.add_argument(
         "--peer", default=None,
         help="the runtime host's IPv4 address for unicast discovery (default: the runtime host's address)",
+    )
+    open_parser.add_argument(
+        "--check-timeout", type=float, default=DEFAULT_CHECK_TIMEOUT_SEC,
+        help=f"seconds to wait for the profile's data to arrive (default {DEFAULT_CHECK_TIMEOUT_SEC:g})",
+    )
+    open_parser.add_argument(
+        "--no-check", action="store_true", help="do not check that data arrives after RViz starts",
     )
     open_parser.set_defaults(func=open_, _iii_mutating=False)
 
