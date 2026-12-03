@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import socket
@@ -20,7 +21,7 @@ import tempfile
 from time import monotonic, sleep as _sleep, time_ns
 from typing import Any, Mapping, Sequence
 
-from . import host_resolution, vehicle_gate
+from . import deploy_progress, host_resolution, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -202,9 +203,12 @@ def _tail(path: Path, limit: int = 4000, *, start_offset: int = 0) -> str:
             stream.seek(0, os.SEEK_END)
             size = stream.tell()
             stream.seek(max(start_offset, size - limit))
-            return stream.read().decode("utf-8", errors="replace")
+            text = stream.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+    # rsync redraws its progress with carriage returns; the diagnostic keeps
+    # only the last drawing of each line (the log keeps everything).
+    return re.sub(r"[^\n]*\r(?!\n)", "", text)
 
 
 def _process_group_exists(process_group: int) -> bool:
@@ -264,7 +268,16 @@ def _run(
     progress: Any = None,
     heartbeat_seconds: float = 20.0,
     timeout_seconds: float | None = None,
+    monitor: Any = None,
 ) -> dict[str, Any]:
+    """Run one command with its output in a log file.
+
+    ``progress`` receives a plain heartbeat line every 20 s; ``monitor`` (see
+    ``iii.deploy_progress``) is polled while the command runs to read its log
+    and is closed once after it ended. A failing monitor is dropped, never the
+    command.
+    """
+
     if dry_run:
         return {"command": list(command), "returncode": None, "stdout": "", "stderr": ""}
     log_root.mkdir(parents=True, exist_ok=True)
@@ -323,6 +336,16 @@ def _run(
             # launch-window Ctrl-C is replayed only inside this owned region.
             if deferred_sigint:
                 raise KeyboardInterrupt()
+
+            def poll_monitor() -> None:
+                nonlocal monitor
+                if monitor is None:
+                    return
+                try:
+                    monitor.poll()
+                except Exception:  # noqa: BLE001 - progress never fails a deployment
+                    monitor = None
+
             while child.poll() is None:
                 if timeout_seconds is not None and monotonic() - started >= timeout_seconds:
                     timed_out = True
@@ -330,6 +353,7 @@ def _run(
                     returncode = 124
                     break
                 _sleep(min(0.25, heartbeat_seconds))
+                poll_monitor()
                 elapsed = monotonic() - started
                 if child.poll() is None and progress is not None and elapsed >= heartbeat_seconds:
                     progress.write(f"  … {stage} still running ({int(elapsed)}s elapsed)\n")
@@ -350,7 +374,12 @@ def _run(
         finally:
             if sigint_handler_may_be_installed:
                 signal.signal(signal.SIGINT, previous_sigint)
-        log.flush()
+            log.flush()
+            if monitor is not None:
+                try:
+                    monitor.close(returncode if child is not None else None)
+                except Exception:  # noqa: BLE001 - progress never fails a deployment
+                    pass
     diagnostic = _tail(log_path, start_offset=command_log_start)
     if progress_error:
         diagnostic = f"{diagnostic.rstrip()}\n{progress_error}".lstrip()
@@ -362,6 +391,7 @@ def _run(
         "log": str(log_path),
         "interrupted": interrupted,
         "timed_out": timed_out,
+        "elapsed_seconds": round(monotonic() - started, 3),
         **({"progress_error": progress_error} if progress_error else {}),
     }
 
@@ -456,6 +486,15 @@ def _remote_command(
 
 
 PARAMETER_SETS_SOURCE = "src/III-Drone-Configuration/config/parameter_sets"
+
+# What the live line says while a stage runs.
+_STAGE_ACTIVITY = {
+    "Pi peer DNS lookup": "looking up the Pi's addresses",
+    "Pi workspace setup": "preparing the Pi workspace",
+    "Pi CLI install": "installing the iii CLI on the Pi",
+    "restart": "restarting the PX4 link, the system daemon and the Runtime API",
+    "parameter sync": "setting the Pi's living parameters to the tracked default",
+}
 
 
 def _parameter_sync_command(remote_workspace: str) -> str:
@@ -607,12 +646,16 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         )
         progress.flush()
     logs = _receipt_root(environment, workspace) / "logs"
+    # One live line on a terminal; plain event lines otherwise; nothing for JSON.
+    view = deploy_progress.LiveView(None if dry_run else progress_stream)
+    state.update(started=monotonic(), view=view)
 
     def run_stage(
         command: Sequence[str],
         stage: str,
         *,
         timeout_seconds: float | None = None,
+        monitor_factory: Any = None,
     ) -> dict[str, Any]:
         log_path = logs / f"command-{time_ns()}.log"
         state.update(
@@ -623,16 +666,38 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         if progress is not None and not dry_run:
             progress.write(f"[start] {stage} log={log_path}\n")
             progress.flush()
+        monitor = None
+        if not dry_run:
+            view.enabled = view.enabled and progress.enabled
+            monitor = (
+                monitor_factory(view, log_path)
+                if monitor_factory is not None
+                else deploy_progress.StageMonitor(view, _STAGE_ACTIVITY.get(stage, stage))
+            )
+        stage_started = monotonic()
         result = _run(
             command,
             dry_run=dry_run,
             stage=stage,
             log_root=logs,
             log_path=log_path,
-            progress=progress.raw_stream if not dry_run else None,
+            # A terminal shows the live line instead of the plain heartbeat.
+            progress=progress.raw_stream if not dry_run and not view.live else None,
             timeout_seconds=timeout_seconds,
+            monitor=monitor,
         )
+        elapsed = monotonic() - stage_started
         result.setdefault("stage", stage)
+        result.setdefault("elapsed_seconds", round(elapsed, 3))
+        detail = None
+        if monitor is not None:
+            try:
+                summary = monitor.summary()
+                detail = monitor.done_detail()
+            except Exception:  # noqa: BLE001 - progress never fails a deployment
+                summary = None
+            if summary is not None:
+                result["progress"] = summary
         try:
             state["results"].append(result)
         finally:
@@ -646,7 +711,11 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             status = "interrupted" if result.get("interrupted") else (
                 "done" if result["returncode"] == 0 else "fail"
             )
-            progress.write(f"[{status}] {stage}\n")
+            progress.write(
+                f"[{status}] {stage} \u2014 {deploy_progress.short_duration(elapsed)}"
+                + (f", {detail}" if detail and status == "done" else "")
+                + "\n"
+            )
             if status == "fail":
                 reason = result.get("stderr", "").strip().splitlines()
                 progress.write(
@@ -761,7 +830,19 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             "--output-dir",
             str(cross_output),
         ]
-        run_stage(cross_command, "cross-build")
+        receipt_root = _receipt_root(environment, workspace)
+
+        def cross_build_monitor(view: Any, log_path: Path) -> Any:
+            return deploy_progress.CrossBuildMonitor(
+                view,
+                "cross-build",
+                log_path,
+                0,
+                colcon_log_root=cross_output / "log",
+                timings_path=receipt_root / deploy_progress.TIMINGS_FILENAME,
+            )
+
+        run_stage(cross_command, "cross-build", monitor_factory=cross_build_monitor)
         if results[-1]["returncode"] not in {0, None}:
             return _result(
                 args,
@@ -825,6 +906,8 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         progress.write(f"[start] source sync ({len(sources)} paths) log={source_log}\n")
         progress.flush()
     synced = 0
+    source_totals = deploy_progress.SyncTotals()
+    source_started = monotonic()
     for source in sources:
         relative = source.relative_to(workspace).as_posix()
         destination = f"{target}:{remote_workspace}/{relative}"
@@ -832,6 +915,7 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         if args.mirror:
             command.append("--delete")
         command.append(rsync_ssh)
+        command.append("--info=progress2")
         command.extend(
             [
             "--exclude=.git",
@@ -848,6 +932,17 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         else:
             command.extend([str(source), destination])
         state.update(current_command=list(command), current_log=str(source_log))
+        source_monitor = None
+        if not dry_run:
+            source_monitor = deploy_progress.RsyncMonitor(
+                view,
+                "source sync",
+                source_log,
+                deploy_progress.file_size(source_log),
+                label=f"{synced + 1}/{len(sources)} {relative}",
+                totals=source_totals,
+                stage_started=source_started,
+            )
         source_result = _run(
             command,
             dry_run=dry_run,
@@ -855,9 +950,12 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             log_root=logs,
             log_path=source_log,
             append_log=True,
-            progress=progress.raw_stream if not dry_run else None,
+            progress=progress.raw_stream if not dry_run and not view.live else None,
+            monitor=source_monitor,
         )
         source_result.setdefault("stage", "source sync")
+        if source_monitor is not None:
+            source_result["progress"] = source_monitor.summary()
         try:
             results.append(source_result)
         finally:
@@ -888,18 +986,29 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
                 cross_install=cross_install,
             )
         synced += 1
-        if progress is not None and not dry_run and synced % 5 == 0 and synced < len(sources):
+        if (
+            progress is not None
+            and not dry_run
+            and not view.live
+            and synced % 5 == 0
+            and synced < len(sources)
+        ):
             progress.write(f"[progress] source sync ({synced}/{len(sources)} paths)\n")
             progress.flush()
 
     if progress is not None and not dry_run:
-        progress.write(f"[done] source sync ({synced}/{len(sources)} paths)\n")
+        progress.write(
+            f"[done] source sync ({synced}/{len(sources)} paths) \u2014 "
+            f"{deploy_progress.short_duration(monotonic() - source_started)}, "
+            f"{source_totals.describe()}\n"
+        )
         progress.flush()
     state.update(current_stage=None, current_command=[], current_log=None)
 
     if cross_install is not None:
         install_command = ["rsync", "-az", "--delete", "--itemize-changes"]
         install_command.append(rsync_ssh)
+        install_command.append("--info=progress2")
         install_command.extend(
             [
                 "--exclude=__pycache__",
@@ -908,7 +1017,13 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
                 f"{target}:{remote_workspace}/install/",
             ]
         )
-        run_stage(install_command, "install sync")
+        run_stage(
+            install_command,
+            "install sync",
+            monitor_factory=lambda view, log_path: deploy_progress.RsyncMonitor(
+                view, "install sync", log_path, 0
+            ),
+        )
         if results[-1]["returncode"] not in {0, None}:
             return _result(
                 args,
@@ -1018,6 +1133,75 @@ def status(args: argparse.Namespace) -> CommandResult:
     )
 
 
+def _totals(
+    state: Mapping[str, Any] | None, results: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Total time, packages rebuilt vs up to date, and what was synchronized."""
+
+    started = (state or {}).get("started")
+    totals: dict[str, Any] = {
+        "seconds": round(monotonic() - started, 3) if started is not None else None,
+        "stage_seconds": {},
+    }
+    synced = {"bytes": 0, "files": 0, "deleted": 0}
+    measured = False
+    for entry in results:
+        stage = entry.get("stage")
+        if stage and entry.get("elapsed_seconds") is not None:
+            totals["stage_seconds"][stage] = round(
+                totals["stage_seconds"].get(stage, 0.0) + float(entry["elapsed_seconds"]), 3
+            )
+        progress = entry.get("progress")
+        if not isinstance(progress, Mapping):
+            continue
+        if stage == "cross-build":
+            totals["cross_build"] = {
+                key: progress.get(key)
+                for key in (
+                    "packages_total",
+                    "packages_rebuilt",
+                    "packages_up_to_date",
+                    "packages_failed",
+                    "agent_rebuilt",
+                )
+            }
+        elif stage in {"source sync", "install sync"}:
+            measured = True
+            for key in synced:
+                synced[key] += int(progress.get(key) or 0)
+    if measured:
+        totals["synced"] = synced
+    return totals
+
+
+def _totals_line(totals: Mapping[str, Any], *, failed: Mapping[str, Any] | None, interrupted: bool) -> str:
+    seconds = totals.get("seconds")
+    took = deploy_progress.short_duration(seconds) if seconds is not None else "an unknown time"
+    stages = totals.get("stage_seconds") or {}
+    if failed is not None:
+        where = failed.get("stage") or "a deployment stage"
+        verb = "interrupted" if interrupted else "stopped"
+        return f"Deployment {verb} after {took}, during {where}."
+    parts = []
+    build = totals.get("cross_build")
+    if "cross-build" in stages:
+        text = f"cross-build {deploy_progress.short_duration(stages['cross-build'])}"
+        if build and build.get("packages_rebuilt") is not None:
+            rebuilt = len(build["packages_rebuilt"])
+            up_to_date = len(build.get("packages_up_to_date") or ())
+            text += f" ({rebuilt} of {rebuilt + up_to_date} packages rebuilt, {up_to_date} up to date)"
+        parts.append(text)
+    synced = totals.get("synced")
+    if synced:
+        sync = deploy_progress.SyncTotals(
+            transferred=synced["bytes"], files=synced["files"], deleted=synced["deleted"]
+        )
+        parts.append(f"synced {sync.describe()}")
+    if "restart" in stages:
+        parts.append(f"restart {deploy_progress.short_duration(stages['restart'])}")
+    return f"Deployment finished in {took}" + (f": {'; '.join(parts)}." if parts else ".")
+
+
 def _result(
     args: argparse.Namespace,
     workspace: Path,
@@ -1074,6 +1258,11 @@ def _result(
         "interrupted_stage": interrupted_stage,
         "commands": list(results),
     }
+    totals = _totals(state, results)
+    receipt["totals"] = totals
+    view = (state or {}).get("view")
+    if view is not None and not dry_run:
+        view.line(_totals_line(totals, failed=failed, interrupted=interrupted))
     receipt_path = _write_receipt(
         _receipt_root(getattr(args, "_iii_environment", os.environ), workspace), receipt
     )
@@ -1108,7 +1297,7 @@ def _result(
             ),
             evidence=(str(receipt_path),),
             payload_schema="iii.developer-deploy-receipt/v1",
-            payload={"receipt": str(receipt_path), "commands": list(results)},
+            payload={"receipt": str(receipt_path), "commands": list(results), "totals": totals},
             next_actions=(next_action,),
         )
     return CommandResult(
@@ -1127,6 +1316,6 @@ def _result(
         target=target,
         evidence=(str(receipt_path),),
         payload_schema="iii.developer-deploy-receipt/v1",
-        payload={"receipt": str(receipt_path), "commands": list(results)},
+        payload={"receipt": str(receipt_path), "commands": list(results), "totals": totals},
         next_actions=(next_action,),
     )

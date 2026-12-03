@@ -1198,7 +1198,9 @@ def test_source_sync_reports_progress_every_five_paths(monkeypatch, tmp_path):
     lines = progress.getvalue().splitlines()
     assert "[progress] source sync (5/12 paths)" in lines
     assert "[progress] source sync (10/12 paths)" in lines
-    assert "[done] source sync (12/12 paths)" in lines
+    done = [line for line in lines if line.startswith("[done] source sync (12/12 paths)")]
+    assert done and "0 files changed, 0 B" in done[0]
+    assert lines[-1].startswith("Deployment finished in ")
     assert not any("component-" in line for line in lines)
 
 

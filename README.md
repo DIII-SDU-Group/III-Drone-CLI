@@ -45,15 +45,47 @@ the selected local source. `--dry-run` previews a command without
 connecting or copying.
 
 Human `deploy dev` runs print the target, workspace, and plan first, followed
-by stage updates for the cross-build, Pi workspace setup, source sync, install
-sync, Pi CLI installation, and restart. After syncing, deployment installs
+by a `[start]` and a `[done]`/`[fail]` line with the elapsed time for each
+stage: the cross-build, Pi workspace setup, source sync, install sync, Pi CLI
+installation, and restart. After syncing, deployment installs
 `/usr/local/bin/iii` and `$HOME/.local/bin/iii` for the SSH login as links to
 the workspace entry point (`/home/iii/.local/bin/iii` for the default account),
 then verifies `iii --help` over SSH before any requested restart.
-Long-running commands emit elapsed-time heartbeats. Command
-output is kept in the deployment receipt's adjacent `logs/` directory; failures
-show the command, log path, and a short diagnostic tail. `--json` keeps stdout
-machine-readable and omits live progress.
+
+While a stage runs, a terminal shows one live line with what is happening and
+for how long. During `--build` it names the cross-build's phase (starting the
+builder, building packages, the Micro XRCE-DDS agent, finishing the install
+tree); while colcon builds it shows packages done/total, the packages building
+now with their elapsed time and make/CMake percentage, and an estimate of the
+remaining time from earlier builds. Each finished package gets a line with its
+duration and whether it was rebuilt or up to date; a failed package gets a
+`[FAILED]` line with its colcon log and its first error lines. The syncs show
+rsync's files, bytes, and rate (`--info=progress2`). The run ends with one
+summary line, for example:
+
+```text
+[start] cross-build log=/home/ffn/.local/state/iii/developer-deployments/logs/command-….log
+  builder started (3.0 s)
+  [ 1/16] dynmsg up to date (0.5 s)
+  …
+  [13/16] iii_drone_core rebuilt (1 min 48 s)
+  building 13/16 · iii_drone_mission 51 s 40% · about 2 min 55 s left · 4 min 10 s in all
+```
+
+```text
+Deployment finished in 9 min 12 s: cross-build 7 min 20 s (8 of 16 packages rebuilt, 8 up to date); synced 1,268 files changed, 121.5 MB; restart 6.2 s.
+```
+
+When the progress stream (stderr) is not a terminal there is no live line:
+the stage and package lines remain and a plain heartbeat follows every 20 s.
+`--json` keeps stdout machine-readable and writes no progress; the receipt and
+the JSON payload carry the same `totals` (time per stage, packages rebuilt and
+up to date, bytes and files synced). The estimate uses
+`cross-build-timings.json` beside the deployment receipts, which each
+successful cross-build updates (the first one starts from the builder's own
+colcon logs). Command output is kept unchanged in the deployment receipt's
+adjacent `logs/` directory; failures show the command, log path, and a short
+diagnostic tail.
 
 `iii host image write --image <image> --device /dev/<device>` writes a supplied
 Pi image directly. It has no image signing or staging protocol.
