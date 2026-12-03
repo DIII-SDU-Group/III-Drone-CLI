@@ -96,6 +96,8 @@ def test_refusals_and_a_missing_daemon():
     result = viz._daemon_call("start", {"command": "viz_start", "profile": "x"}, lambda: client)
     assert result.outcome is Outcome.REJECTED and result.code == "III_VIZ_PROFILE_INVALID"
     assert "profiles: flight" in result.summary
+    old = _Client({"viz_status": RuntimeError("Unknown command: viz_status")})
+    assert viz._daemon_call("status", {"command": "viz_status"}, lambda: old).code == "III_VIZ_DAEMON_OUTDATED"
     down = viz._daemon_call("status", {"command": "viz_status"}, lambda: _Client({}, up=False))
     assert down.code == "III_VIZ_DAEMON_UNAVAILABLE"
 

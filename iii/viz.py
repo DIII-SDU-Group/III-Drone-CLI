@@ -144,6 +144,17 @@ def _daemon_call(action: str, request: dict, client_factory=_daemon) -> CommandR
     try:
         result = client._request(request, timeout_sec=30.0)
     except RuntimeError as exc:
+        if str(exc).startswith("Unknown command: viz_"):
+            return _result(
+                action, Outcome.REJECTED, "III_VIZ_DAEMON_OUTDATED",
+                "The running system daemon predates iii viz.",
+                findings=(Finding("III_VIZ_DAEMON_OUTDATED", str(exc)),),
+                next_actions=(
+                    NextAction(("iii", "deploy", "dev"),
+                               "Pi: deploy (it restarts the daemon) while the aircraft is disarmed and landed."),
+                    NextAction(("iii", "system", "daemon", "restart"), "SIM: restart the system daemon."),
+                ),
+            )
         code = getattr(exc, "code", None) or "III_VIZ_FAILED"
         return _result(
             action, Outcome.REJECTED if getattr(exc, "code", None) else Outcome.FAILED,
