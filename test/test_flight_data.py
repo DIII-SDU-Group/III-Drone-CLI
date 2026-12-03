@@ -118,6 +118,104 @@ def test_segments_from_the_timeline():
     assert ground.detail == "never armed"
 
 
+# A flight with a planned PX4 reboot and the daemon's housekeeping, as Supervision writes it.
+REBOOT_TIMELINE = [
+    {"t": "2026-12-02T10:00:00.000Z", "event": "flight_opened", "reason": "daemon_start", "previous": None},
+    {"t": "2026-12-02T10:00:00.100Z", "event": "clock_unsynchronized", "detail": "chrony: not synchronised"},
+    {"t": "2026-12-02T10:00:01.000Z", "event": "recording_started", "bag": "rosbag"},
+    {"t": "2026-12-02T10:00:30.000Z", "event": "clock_synchronized", "detail": "chrony: synchronised",
+     "corrected_seconds": 75.0},
+    {"t": "2026-12-02T10:00:31.000Z", "event": "flight_renamed", "previous_id": "2026-12-02_09-58-45Z"},
+    {"t": "2026-12-02T10:01:00.000Z", "event": "node_started", "node": "micro_xrce_dds_agent", "reason": "system start"},
+    {"t": "2026-12-02T10:01:00.100Z", "event": "node_started", "node": "mission_executor", "reason": "system start"},
+    {"t": "2026-12-02T10:01:00.200Z", "event": "node_started", "node": "tf_publisher", "reason": "system start"},
+    {"t": "2026-12-02T10:01:00.300Z", "event": "node_started", "node": "pl_mapper", "reason": "system start"},
+    {"t": "2026-12-02T10:01:05.000Z", "event": "px4_clock_set", "set_at": "2026-12-02T10:01:05Z",
+     "offset_seconds": -3.2, "detail": "PX4 clock set from the onboard computer (it was 3 s behind UTC; no GPS time)"},
+    {"t": "2026-12-02T10:02:00.000Z", "event": "node_stopped", "node": "mission_executor", "reason": "system stop"},
+    {"t": "2026-12-02T10:02:10.000Z", "event": "px4_reboot", "forced": False},
+    {"t": "2026-12-02T10:02:51.000Z", "event": "px4_reboot_completed", "seconds": 41.2,
+     "heartbeat_after_seconds": 18.4},
+    {"t": "2026-12-02T10:03:00.000Z", "event": "px4_log_listing", "reason": "link connected", "result": "listed",
+     "tries": 3, "logs": 12, "new": 1, "sd_card_error": "STORAGE_INFORMATION timed out"},
+    {"t": "2026-12-02T10:03:01.000Z", "event": "px4_log_listed", "file": "2026-12-02_09-50-00Z.ulg", "size": 900,
+     "listed": "2026-12-02T09:59:58Z"},
+    {"t": "2026-12-02T10:03:30.000Z", "event": "px4_sd_card", "reason": "link connected", "result": "read",
+     "tries": 2},
+    {"t": "2026-12-02T10:04:00.000Z", "event": "px4_reboot", "forced": True, "overridden": ["px4_log_blocking"]},
+    {"t": "2026-12-02T10:07:00.000Z", "event": "px4_reboot_failed", "seconds": 180.0,
+     "error": "PX4's heartbeat did not return within 180 s of the reboot"},
+    {"t": "2026-12-02T10:08:00.000Z", "event": "px4_log_listing", "reason": "cut", "result": "failed", "tries": 5,
+     "error": "MAVLink timeout"},
+    {"t": "2026-12-02T10:08:30.000Z", "event": "px4_sd_card", "reason": "cut", "result": "failed", "tries": 5,
+     "error": "no STORAGE_INFORMATION"},
+    {"t": "2026-12-02T10:09:00.000Z", "event": "armed"},
+    {"t": "2026-12-02T10:09:05.000Z", "event": "gripper_closed"},
+    {"t": "2026-12-02T10:09:06.000Z", "event": "gripper_opened"},
+    {"t": "2026-12-02T10:09:10.000Z", "event": "disarmed"},
+    {"t": "2026-12-02T10:09:11.000Z", "event": "recording_stopped", "bag": "rosbag"},
+    {"t": "2026-12-02T10:09:11.000Z", "event": "flight_closed", "reason": "cut"},
+]
+REBOOT_NOTES = [
+    ("clock", "onboard clock not synchronized: chrony: not synchronised"),
+    ("rosbag", "rosbag recording started"),
+    ("clock", "onboard clock synchronized; times before corrected by 1 min 15 s"),
+    ("flight", "renamed from 2026-12-02_09-58-45Z (clock step)"),
+    ("nodes", "4 nodes started (system start)"),
+    ("PX4", "clock set from the onboard computer (it was 3 s behind UTC; no GPS time)"),
+    ("nodes", "mission_executor stopped (system stop)"),
+    ("PX4", "reboot requested (iii px4 reboot)"),
+    ("PX4", "rebooted (planned) in 41 s; heartbeat back after 18 s"),
+    ("PX4", "logs listed after 3 tries (link connected): 12 on PX4, 1 new; "
+            "SD card not read: STORAGE_INFORMATION timed out"),
+    ("PX4 log", "2026-12-02_09-50-00Z.ulg on PX4"),
+    ("PX4", "SD card read after 2 tries (link connected)"),
+    ("PX4", "reboot requested (iii px4 reboot), forced, overriding px4_log_blocking"),
+    ("PX4", "reboot failed after 3 min 0 s: PX4's heartbeat did not return within 180 s of the reboot"),
+    ("PX4", "log listing failed after 5 tries (cut): MAVLink timeout"),
+    ("PX4", "SD card read failed after 5 tries (cut): no STORAGE_INFORMATION"),
+    ("vehicle", "armed"),
+    ("gripper", "closed"),
+    ("gripper", "opened"),
+    ("vehicle", "disarmed"),
+    ("rosbag", "rosbag recording stopped"),
+]
+
+
+def test_every_timeline_event_is_shown_as_an_instant():
+    meta = {"started_at": "2026-12-02T10:00:00Z", "ended_at": "2026-12-02T10:09:11Z"}
+    timeline = fdc.segments(meta, REBOOT_TIMELINE)
+    assert timeline[0] == fdc.Segment("ground", fdc.parse_time("2026-12-02T10:00:00Z"),
+                                      fdc.parse_time("2026-12-02T10:09:00Z"), "before the first arm")
+    assert [(s.kind, s.detail) for s in timeline[1:]] == REBOOT_NOTES
+    assert all(s.end is None and s.event for s in timeline[1:])
+    assert timeline[5].event == "node_started" and timeline[9].event == "px4_reboot_completed"
+    # A single PX4 listing on the first try says nothing about tries.
+    once = {"event": "px4_log_listing", "reason": "cut", "result": "listed", "tries": 1, "logs": 3, "new": 0}
+    assert fdc.event_note(once) == ("PX4", "logs listed (cut): 3 on PX4, 0 new")
+    assert fdc.event_note({"event": "px4_sd_card", "result": "read", "tries": 1}) == ("PX4", "SD card read")
+    assert fdc.event_note({"event": "flight_opened", "reason": "cut"}) is None
+
+
+def test_info_shows_the_reboot_and_the_listings(monkeypatch, tmp_path):
+    flight = _flight("2026-12-02_10-00-00Z", flown=False)
+    _fake_host(monkeypatch, [flight])
+    meta = dict(flight.meta, ended_at="2026-12-02T10:09:11Z", start_reason="daemon_start")
+    monkeypatch.setattr(fdc, "read_timeline", lambda args, f: (meta, REBOOT_TIMELINE))
+    result = fdc.info(_args(tmp_path, name=flight.id))
+    human = result.render_human()
+    lines = [" ".join(line.split()) for line in human.splitlines()]
+    assert "PX4 10:02:51 - - rebooted (planned) in 41 s; heartbeat back after 18 s" in lines
+    assert any(line.startswith("PX4 10:03:00 - - logs listed after 3 tries (link connected)") for line in lines)
+    assert "PX4 10:08:00 - - log listing failed after 5 tries (cut): MAVLink timeout" in lines
+    assert "PX4 10:03:30 - - SD card read after 2 tries (link connected)" in lines
+    assert "nodes 10:01:00 - - 4 nodes started (system start)" in lines
+    segments = result.payload["flight"]["segments"]
+    listing = next(s for s in segments if s.get("event") == "px4_log_listing")
+    assert listing["end"] is None and "after 3 tries" in listing["detail"]
+    assert "event" not in segments[0]
+
+
 def test_list_marks_not_flown_and_downloading(monkeypatch, tmp_path):
     _fake_host(monkeypatch, [EARLY, IDLE, LATE, OPEN])
     _write(tmp_path / "mirror", EARLY)
