@@ -340,6 +340,17 @@ def _print_result_summary(result: dict, *, operation: str) -> None:
         _print_services_summary(result.get("services"))
     _print_managed_summary(result, operation=operation)
     _print_blocked_summary(result.get("blocked_nodes"))
+    _print_degraded_entities(result.get("degraded_entities"))
+
+
+def _print_degraded_entities(degraded: dict | None) -> None:
+    """Optional entities the last start left down; their capability's missions are refused."""
+    if not degraded:
+        return
+    print("\nDEGRADED - running without these optional entities (missions needing them are refused):")
+    for key, entry in sorted(degraded.items()):
+        capability = entry.get("capability") or "optional"
+        print(f"  {key} ({capability}): {entry.get('reason', 'unknown reason')}")
 
 
 def _print_status_result(result: dict, runtime: dict | None = None) -> None:
@@ -356,6 +367,7 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     print("\nManaged nodes:")
     for key, state in sorted(result["managed_nodes"].items()):
         print(f"  {key}: {state}")
+    _print_degraded_entities(result.get("degraded_entities"))
     print("\nServices:")
     for key, state in sorted(result.get("services", {}).items()):
         alive = "alive" if state["alive"] else "dead"
