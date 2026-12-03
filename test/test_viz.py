@@ -211,6 +211,14 @@ def test_open_with_an_explicit_peer_a_sim_target_and_refusals(workspace):
     assert missing.code == "III_VIZ_CONTAINER_UNAVAILABLE"
     assert missing.next_actions[0].command == ("./iii-dev", "container", "up")
 
+    def no_docker(command, **kwargs):
+        raise FileNotFoundError(command[0])
+
+    inside = viz.open_(_args(viz_profile="flight"), runner=no_docker)
+    assert inside.outcome is Outcome.REJECTED
+    assert inside.code == "III_VIZ_DOCKER_UNAVAILABLE"
+    assert "not inside the devcontainer" in inside.findings[0].message
+
 
 def test_open_passes_this_sessions_x_cookie(workspace, tmp_path):
     cookie = tmp_path / "cookie"

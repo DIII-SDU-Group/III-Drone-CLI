@@ -222,9 +222,16 @@ def _run(command: Sequence[str], **kwargs) -> subprocess.CompletedProcess:
 
 
 def container_id(workspace: Path, runner: Runner = _run) -> str:
-    completed = runner(
-        ["docker", "ps", "--filter", f"label=devcontainer.local_folder={workspace}", "--format", "{{.ID}}"]
-    )
+    try:
+        completed = runner(
+            ["docker", "ps", "--filter", f"label=devcontainer.local_folder={workspace}", "--format", "{{.ID}}"]
+        )
+    except FileNotFoundError as exc:
+        raise VizError(
+            "III_VIZ_DOCKER_UNAVAILABLE",
+            "docker is not available here: iii viz open and play run on the ground computer, "
+            "not inside the devcontainer",
+        ) from exc
     ids = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
     if completed.returncode or len(ids) != 1:
         raise VizError(
