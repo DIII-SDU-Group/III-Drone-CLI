@@ -371,6 +371,11 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
         )
         if not state["ready"]:
             print(f"    {state['reason']}")
+    from .viz import status_line
+
+    visualization = status_line(result.get("visualization"))
+    if visualization:
+        print(f"\n{visualization}")
     print("\nProcesses:")
     for key, state in sorted(result["processes"].items()):
         alive = "alive" if state["alive"] else "dead"

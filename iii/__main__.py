@@ -62,6 +62,7 @@ PROGRESS_STREAM_COMMANDS = {
     ("opti-track", "calibrate"),
     ("flight-data", "pull"),
     ("flight-data", "clear"),
+    ("viz", "play"),
     ("gc", "start"),
     ("gc", "restart"),
     ("gc", "stop"),
@@ -137,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
         "flight-data", help="Flights: rosbag, III logs and PX4 logs per flight; status, list, info, pull, clear"
     )
     import_module("iii.flight_data_commands").initialize(parser_flight_data)
+
+    parser_viz = subparsers.add_parser(
+        "viz", help="Live visualization over Wi-Fi (start/stop/status on the Pi, open RViz here) and bag playback"
+    )
+    import_module("iii.viz").initialize(parser_viz)
 
     px4 = import_module("iii.px4")
     parser_px4 = subparsers.add_parser(
@@ -249,7 +255,7 @@ def main(
             result = parser_result(
                 argv=parser_argv,
                 help_text=selected_parser.format_help(),
-                error="--host selects a runtime only for system, api, config and flight-data commands.",
+                error="--host selects a runtime only for system, api, config, flight-data and viz commands.",
                 path=path,
             )
             return render(result, output=options.output, stdout=out, stderr=err)
