@@ -190,6 +190,27 @@ def test_restart_iii_starts_iii_again_when_the_pi_refuses_after_the_stop(api):
     assert "started again" in result.findings[-1].message
 
 
+def test_restart_iii_starts_iii_again_when_px4_refuses_and_its_link_never_drops(api):
+    api["api"] = FakeApi([III], running=["a"], final={
+        "state": "failed", "id": 1, "link_dropped_after_seconds": None,
+        "error": "PX4 did not take the reboot: COMMAND_DENIED"})
+    result = _run(_args(restart_iii=True))
+    assert result.outcome is Outcome.FAILED and result.code == "III_PX4_REBOOT_FAILED"
+    assert [command for command, _ in api["api"].commands] == ["runtime.stop", "runtime.start"]
+    assert result.payload["iii_restarted"] is True
+    assert "never dropped, so III was started again" in result.findings[-1].message
+
+
+def test_restart_iii_leaves_iii_stopped_when_px4_went_away_and_did_not_return(api):
+    api["api"] = FakeApi([III], running=["a"], final={
+        "state": "failed", "id": 1, "link_dropped_after_seconds": 1.2,
+        "error": "PX4's heartbeat did not return within 120 s"})
+    result = _run(_args(restart_iii=True))
+    assert result.outcome is Outcome.FAILED
+    assert [command for command, _ in api["api"].commands] == ["runtime.stop"]
+    assert "stays stopped" in result.findings[-1].message
+
+
 def test_a_stop_that_fails_reboots_nothing(api):
     api["api"] = FakeApi([III], running=["a"])
     api["api"].command_replies["runtime.stop"] = {"accepted": False, "message": "vehicle is armed"}

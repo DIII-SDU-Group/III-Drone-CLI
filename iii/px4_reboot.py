@@ -312,7 +312,17 @@ def reboot(
     if status.get("state") != "done":
         error = str(status.get("error") or "the flight controller reboot did not complete")
         findings.append(Finding("III_PX4_REBOOT_FAILED", error))
-        if stopped:
+        if stopped and status.get("state") == "failed" and status.get("link_dropped_after_seconds") is None:
+            # PX4's link never dropped (SITL, for one, refuses every reboot):
+            # PX4 never went away, so III goes back to how it was.
+            failure = _start_iii(lifecycle_client, clock=clock, sleep=sleep)
+            payload["iii_restarted"] = failure is None
+            findings.append(Finding(
+                "III_PX4_REBOOT_III_STATE",
+                "PX4's link never dropped, so III was started again." if failure is None else
+                f"PX4's link never dropped, but III could not be started again: {failure}. "
+                "Start it with 'iii system start'.", severity="warning"))
+        elif stopped:
             findings.append(Finding("III_PX4_REBOOT_III_STATE",
                                     "III was stopped for the reboot and stays stopped; start it with "
                                     "'iii system start' once PX4 is back.", severity="warning"))
