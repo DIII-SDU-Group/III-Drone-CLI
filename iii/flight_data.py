@@ -19,7 +19,10 @@ import re
 import subprocess
 import threading
 import time
-from typing import Callable, TextIO
+import shlex
+from typing import Callable, Sequence, TextIO
+
+from . import host_resolution
 
 REMOTE_ROOT = "/home/iii/ws/flight-data"
 LOCAL_DIRECTORY = "flight-data"
@@ -160,6 +163,17 @@ def host(args: argparse.Namespace) -> str:
             or env.get("III_RUNTIME_HOST") or "iii.local")
 
 
+def ssh_options(args: argparse.Namespace) -> list[str]:
+    """SSH options for the runtime host: an unresolvable ``.local`` name uses its
+    last known address, host-key checking stays strict (``iii.host_resolution``)."""
+    return [*SSH_OPTIONS, *host_resolution.ssh_options(host(args))]
+
+
+def api_address(args: argparse.Namespace) -> str:
+    """The runtime host for HTTP: the name, or its last known address when it does not resolve."""
+    return host_resolution.connect_address(host(args))
+
+
 def where(args: argparse.Namespace) -> str:
     return host(args) if remote(args) else "this computer"
 
@@ -184,7 +198,8 @@ def shown(path: Path) -> str:
 _PROGRESS = re.compile(r"^\s*([\d,]+)\s+(\d+)%\s+(\S+)\s+(\d+:\d+:\d+)")
 
 
-def rsync(ssh_target: str, remote_path: str, target: Path, on_bytes: Callable[[int], None]) -> None:
+def rsync(ssh_target: str, remote_path: str, target: Path, on_bytes: Callable[[int], None],
+          ssh_options: Sequence[str] = SSH_OPTIONS) -> None:
     """Copy ``remote_path`` (a directory when it ends in '/') to ``target``, in place.
 
     Files still being written on the host (``*.part``) are left out.
@@ -192,7 +207,7 @@ def rsync(ssh_target: str, remote_path: str, target: Path, on_bytes: Callable[[i
     target.mkdir(parents=True, exist_ok=True)
     command = [
         "rsync", "-a", "--partial", "--info=progress2", "--no-inc-recursive", "--exclude=*.part",
-        "--exclude=*.part.cancelled", "-e", "ssh " + " ".join(SSH_OPTIONS), f"{ssh_target}:{remote_path}",
+        "--exclude=*.part.cancelled", "-e", shlex.join(["ssh", *ssh_options]), f"{ssh_target}:{remote_path}",
         str(target) + "/",
     ]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

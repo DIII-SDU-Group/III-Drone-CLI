@@ -358,12 +358,6 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     print(f"Profile: {result.get('profile')}")
     if result.get("session_id"):
         print(f"Log session: {result['session_id']} ({result.get('session_dir')})")
-    auto_stop = (runtime or {}).get("auto_stop")
-    if isinstance(auto_stop, dict):
-        line = auto_stop.get("detail") or auto_stop.get("state")
-        if auto_stop.get("last_result"):
-            line = f"{line}; last: {auto_stop['last_result']} ({auto_stop.get('last_reason') or auto_stop.get('last_detail')})"
-        print(f"Auto stop after disarm: {line}")
     print("\nManaged nodes:")
     for key, state in sorted(result["managed_nodes"].items()):
         print(f"  {key}: {state}")

@@ -3,11 +3,21 @@
 One record per flight (see docs/flight-data.md and ``flight_data``): a flight
 runs from III boot, or the previous cut, to the next cut (disarmed with no
 mission running and not perched on a cable). ``status`` asks the Runtime API
-for the system daemon's flight data state (the open flight, recording, PX4 log
-download, auto stop, storage). ``list``, ``info``, ``pull`` and ``clear`` read
-the flights with a short Python helper on the runtime host, or here for SIM.
-A flight without a takeoff is "not flown": kept, marked, and skipped by
-``--latest``.
+for the system daemon's flight data state (the open flight, recording, PX4
+logs, storage). ``list``, ``info``, ``pull`` and ``clear`` read the flights
+with a short Python helper on the runtime host, or here for SIM. A flight
+without a takeoff is "not flown": kept, marked, and skipped by ``--latest``.
+
+PX4's SD card is the store for PX4 logs: at each cut the daemon only lists
+them, and each flight names its log(s) ``on_px4``. ``pull`` first has the
+daemon download the selected flights' logs onto the runtime host (refused
+unless the aircraft is disarmed and landed; III's PX4 arming check refuses
+arming meanwhile), then copies the flights here and ends with a report: the
+rosbag, the III logs and each PX4 log of every flight, OK or WARN.
+
+The runtime host is reached by name; an unresolvable ``.local`` name uses its
+last known address (``iii.host_resolution``) with SSH host-key checking kept
+strict.
 """
 
 from __future__ import annotations
@@ -28,7 +38,7 @@ from typing import Any, Callable, Sequence
 import yaml
 
 from . import flight_data
-from .flight_data import SSH_OPTIONS, Progress, _bar, _duration, _mb
+from .flight_data import Progress, _bar, _duration, _mb
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 
@@ -216,13 +226,25 @@ class Flight:
 
     @property
     def px4_downloading(self) -> bool:
-        return self.partial or any(e.get("state") in ("pending", "downloading") for e in self.px4_logs)
+        """A PX4 log is downloading into the flight on the host right now."""
+        return self.partial or any(e.get("state") == "downloading" for e in self.px4_logs)
+
+    @property
+    def px4_on_px4(self) -> list[dict[str, Any]]:
+        """The flight's PX4 logs still only on PX4 (not downloaded to the host yet)."""
+        return [e for e in self.px4_logs if px4_state(e) in ("on PX4", "downloading")]
 
     def length(self, now: float) -> float | None:
         if self.started is None:
             return None
         end = self.ended.timestamp() if self.ended else (now if self.open else None)
         return None if end is None else max(0.0, end - self.started.timestamp())
+
+
+def px4_state(entry: dict[str, Any]) -> str:
+    """A flight.yaml PX4 log state for people: on PX4, downloading, pulled, missing."""
+    state = str(entry.get("state") or "")
+    return {"on_px4": "on PX4", "pending": "on PX4", "staged": "pulled"}.get(state, state or "unknown")
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -262,7 +284,8 @@ def _root(args: argparse.Namespace) -> str:
 
 def _run_helper(args: argparse.Namespace, helper_args: Sequence[str], what: str) -> dict[str, Any]:
     if flight_data.remote(args):
-        command = ["ssh", "-T", *SSH_OPTIONS, f"iii@{flight_data.host(args)}", "python3 - " + shlex.join(helper_args)]
+        command = ["ssh", "-T", *flight_data.ssh_options(args), f"iii@{flight_data.host(args)}",
+                   "python3 - " + shlex.join(helper_args)]
     else:
         command = [sys.executable or "python3", "-", *helper_args]
     try:
@@ -447,14 +470,14 @@ def segments(meta: dict[str, Any], events: Sequence[dict[str, Any]]) -> list[Seg
             out.append(Segment("custom operation", since, when, operation))
         elif name == "cut_held":
             out.append(Segment("held open", when, None, str(event.get("reason") or "").replace("_", " ")))
-        elif name in ("px4_log_staged", "px4_log_download_failed"):
-            what = "staged" if name == "px4_log_staged" else f"failed: {event.get('error')}"
+        elif name in ("px4_log_listed", "px4_log_pulled", "px4_log_staged", "px4_log_missing",
+                      "px4_log_download_failed"):
+            what = {"px4_log_listed": "on PX4", "px4_log_pulled": "pulled", "px4_log_staged": "pulled",
+                    "px4_log_missing": "missing (PX4 no longer has it)"}.get(name) or f"failed: {event.get('error')}"
             out.append(Segment("PX4 log", when, None, f"{event.get('file')} {what}"))
         elif name == "px4_log_started_before_flight":
             out.append(Segment("PX4 log", parse_time(event.get("log_start") or event.get("px4_boot")), None,
                                "started before this flight (PX4 booted before III)"))
-        elif name == "auto_stop":
-            out.append(Segment("auto stop", when, None, f"stopped {len(event.get('stopped') or [])} nodes"))
         elif name == "error":
             out.append(Segment("error", when, None, str(event.get("detail") or "")))
     for key, (since, detail) in open_since.items():
@@ -484,12 +507,19 @@ def _table(rows: list[list[str]]) -> list[str]:
             for row in rows]
 
 
+def px4_counts(logs: Sequence[dict[str, Any]]) -> str:
+    """'1 pulled, 1 on PX4, 1 missing' (in that order); '-' without logs."""
+    counts: dict[str, int] = {}
+    for entry in logs:
+        state = px4_state(entry)
+        counts[state] = counts.get(state, 0) + 1
+    order = ["pulled", "downloading", "on PX4", "missing"]
+    parts = [f"{counts[state]} {state}" for state in order + sorted(set(counts) - set(order)) if counts.get(state)]
+    return ", ".join(parts) or "-"
+
+
 def _px4_cell(flight: Flight) -> str:
-    logs = flight.px4_logs
-    staged = sum(1 for e in logs if e.get("state") == "staged")
-    if flight.px4_downloading:
-        return f"{staged} + downloading"
-    return str(staged) if logs else "-"
+    return px4_counts(flight.px4_logs)
 
 
 def _result(outcome: Outcome, code: str, summary: str, *, action: str, args: argparse.Namespace,
@@ -545,24 +575,51 @@ def _api(args: argparse.Namespace) -> RuntimeApiClient:
     env = flight_data.environment(args)
     port = env.get("III_RUNTIME_API_PORT", "8765")
     if flight_data.remote(args):
-        return RuntimeApiClient(base_url=f"http://{flight_data.host(args)}:{port}", timeout_seconds=6.0)
+        return RuntimeApiClient(base_url=f"http://{flight_data.api_address(args)}:{port}", timeout_seconds=6.0)
     return RuntimeApiClient(base_url=env.get("III_RUNTIME_API_URL") or f"http://127.0.0.1:{port}",
                             timeout_seconds=6.0)
 
 
 def px4_log_line(px4_log: dict[str, Any]) -> str:
+    """What the daemon is doing with PX4's logs right now."""
     state = str(px4_log.get("state") or "unknown")
-    if state in ("downloading", "backfilling", "draining") and px4_log.get("file"):
+    if state == "downloading" and px4_log.get("file"):
         progress = float(px4_log.get("progress") or 0.0)
         eta = px4_log.get("eta_seconds")
-        line = (f"{state.replace('_', ' ')} {px4_log['file']} {_bar(progress, 16)} {progress * 100:3.0f}%"
+        line = (f"downloading {px4_log['file']} {_bar(progress, 16)} {progress * 100:3.0f}%"
                 + (f", {_duration(float(eta))} left" if eta is not None else ""))
-        if px4_log.get("blocking"):
-            line += " (III commands wait for it)"
     else:
         line = str(px4_log.get("detail") or state.replace("_", " "))
-    if px4_log.get("pending_count"):
-        line += f"; {px4_log['pending_count']} older log(s) to back-fill"
+    return line
+
+
+def px4_request_line(request: dict[str, Any]) -> str:
+    total = request.get("total")
+    done = int(request.get("done") or 0)
+    files = f"{done}/{total} log(s)" if total is not None else "listing"
+    line = f"download request {request.get('id')}: {request.get('state')}, {files}"
+    if request.get("error"):
+        line += f": {request['error']}"
+    return line
+
+
+def sd_card_line(sd_card: dict[str, Any] | None) -> str:
+    if not sd_card:
+        return "not read yet"
+    parts = []
+    if sd_card.get("free_bytes") is not None:
+        parts.append(f"{_size(int(sd_card['free_bytes']))} free"
+                     + (f" of {_size(int(sd_card['total_bytes']))}" if sd_card.get("total_bytes") else ""))
+    else:
+        parts.append("free space unknown")
+    dirs_max = sd_card.get("dirs_max")
+    if dirs_max is not None:
+        parts.append(f"SDLOG_DIRS_MAX {dirs_max}" + (" (no limit)" if dirs_max == 0 else ""))
+    if sd_card.get("log_count") is not None:
+        parts.append(f"{sd_card['log_count']} logs ({_size(int(sd_card.get('listed_bytes') or 0))})")
+    line = "; ".join(parts)
+    if sd_card.get("error"):
+        line += f" ({sd_card['error']})"
     return line
 
 
@@ -599,9 +656,7 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
                 what += f", missions {', '.join(last_flight['missions'])}"
         else:
             what = "not flown"
-        logs = last_flight.get("px4_logs") or []
-        staged = sum(1 for entry in logs if entry.get("state") == "staged")
-        what += f"; PX4 logs {staged}" + (f" + {len(logs) - staged} downloading" if len(logs) > staged else "")
+        what += f"; PX4 logs: {px4_counts(last_flight.get('px4_logs') or [])}"
         lines.append(f"Last flight: {last_flight.get('id')} {span}: {what}")
     recording = state.get("recording") or {}
     lines.append("Recording:   " + (f"active, {_size(int(recording.get('size_bytes') or 0))}, "
@@ -611,25 +666,42 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
     link = state.get("px4_link") or {}
     lines.append("PX4 link:    " + ("connected" if link.get("connected") else f"not connected {link.get('error') or ''}".rstrip()))
     px4_log = state.get("px4_log") or {}
-    lines.append(f"PX4 logs:    {px4_log_line(px4_log)}")
-    if px4_log.get("last_staged"):
-        last = px4_log["last_staged"]
-        where = last.get("flight_id") or "unknown/px4 (no flight)"
-        lines.append(f"             last staged {last.get('file')} into {where}")
+    pending = px4_log.get("pending_count")
+    held = ("not listed yet" if pending is None else
+            f"{pending} on PX4 not pulled yet ({_size(int(px4_log.get('pending_bytes') or 0))})")
+    if px4_log.get("missing_count"):
+        held += f", {px4_log['missing_count']} missing"
+    if px4_log.get("unattributed_count"):
+        held += f"; {px4_log['unattributed_count']} older log(s) belong to no flight"
+    lines.append(f"PX4 logs:    {held}")
+    lines.append(f"             {px4_log_line(px4_log)}")
+    request = px4_log.get("request") or {}
+    if request:
+        lines.append(f"             {px4_request_line(request)}")
+        if request.get("state") == "failed" and request.get("error"):
+            problems.append(f"PX4 log download: {request['error']}")
+    if px4_log.get("last_pulled"):
+        last = px4_log["last_pulled"]
+        lines.append(f"             last pulled {last.get('file')} into {last.get('flight_id') or 'no flight'}")
+    if px4_log.get("blocking"):
+        lines.append("Arming:      refused by III's PX4 arming check until the PX4 log download ends")
+    lines.append(f"PX4 SD card: {sd_card_line(px4_log.get('sd_card'))}")
+    if px4_log.get("warning"):
+        problems.append(str(px4_log["warning"]))
+    if px4_log.get("missing_count"):
+        problems.append(f"{px4_log['missing_count']} PX4 log(s) are missing: PX4 no longer has them and they "
+                        "were never pulled")
     if px4_log.get("last_error"):
-        problems.append(f"PX4 log download: {px4_log['last_error']}")
-    auto = state.get("auto_stop") or {}
-    if auto:
-        last = auto.get("last") or {}
-        lines.append("Auto stop:   " + ("on" if auto.get("enabled") else "off")
-                     + (f"; last {last.get('result')} at {last.get('at')}" if last else ""))
+        problems.append(f"PX4 logs: {px4_log['last_error']}")
     storage = state.get("storage") or {}
     if storage:
         lines.append(f"Storage:     {_size(int(storage.get('used_bytes') or 0))} of "
                      f"{_size(int(storage.get('budget_bytes') or 0))}; {_size(int(storage.get('free_bytes') or 0))} free")
     summary = (f"Flight {flight.get('id')} open" if flight else "No flight open")
     if px4_log.get("blocking"):
-        summary += "; a PX4 log is downloading"
+        summary += "; a PX4 log is downloading (arming refused)"
+    elif pending:
+        summary += f"; {pending} PX4 log(s) on PX4 not pulled yet"
     return summary + ".", lines + [f"Problem:     {p}" for p in problems], problems
 
 
@@ -683,8 +755,10 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
         lines += ["", f"{_plural(len(missing), 'flight')} ({_size(sum(f.size for f in missing))}) not complete "
                       "on this computer yet."]
         actions.append(NextAction(("iii", "flight-data", "pull"), "Pull the flights not here yet."))
-    if any(f.px4_downloading for f in shown):
-        lines.append("A PX4 log is still downloading into a flight on the host; pull again once it is staged.")
+    if any(f.px4_on_px4 for f in shown if not f.open):
+        lines.append("'on PX4': the PX4 log is still on PX4's SD card; 'iii flight-data pull' downloads it.")
+    if any(px4_state(e) == "missing" for f in shown for e in f.px4_logs):
+        lines.append("'missing': PX4 no longer has the log (rotated away) and it was never pulled.")
     if any(f.state == "cut off" for f in shown):
         lines.append("'cut off': the flight never recorded its end (power loss, crash or daemon restart).")
     flown = [f for f in shown if f.flown and not f.unknown]
@@ -695,7 +769,7 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
                    display="\n".join(lines), next_actions=actions,
                    payload={"flights": [{"path": f.path, "id": f.id, "profile": f.profile, "state": f.state,
                                          "flown": f.flown, "size": f.size, "px4_logs": f.px4_logs,
-                                         "px4_downloading": f.px4_downloading,
+                                         "px4_on_px4": len(f.px4_on_px4),
                                          "started": f.started.isoformat() if f.started else None,
                                          "missions": f.meta.get("missions") or []} for f in shown]})
 
@@ -721,8 +795,7 @@ def info(args: argparse.Namespace) -> CommandResult:
         f"Length:    {_duration(length) if length is not None else '-'}; "
         f"{_plural(flight.takeoffs, 'takeoff')}, {_duration(float(meta.get('airborne_seconds') or 0))} airborne",
         f"Missions:  {', '.join(meta.get('missions') or []) or 'none'}",
-        "PX4 logs:  " + (", ".join(f"{e.get('file')} ({e.get('state')})" for e in flight.px4_logs) or "none")
-        + (" — still downloading on the host" if flight.px4_downloading else ""),
+        "PX4 logs:  " + (", ".join(f"{e.get('file')} ({px4_state(e)})" for e in flight.px4_logs) or "none"),
         f"Rosbag:    {_size(int((meta.get('rosbag') or {}).get('size_bytes') or 0))}, "
         f"{(meta.get('rosbag') or {}).get('topic_count') or '?'} topics",
         f"Size:      {_size(flight.size)} in {_plural(len(flight.files), 'file')}",
@@ -747,13 +820,21 @@ def info(args: argparse.Namespace) -> CommandResult:
 
 def copy_flight(args: argparse.Namespace, flight: Flight, target: Path, on_bytes: Callable[[int], None]) -> None:
     try:
-        flight_data.rsync(f"iii@{flight_data.host(args)}", f"{flight_data.REMOTE_ROOT}/{flight.path}/", target, on_bytes)
+        flight_data.rsync(f"iii@{flight_data.host(args)}", f"{flight_data.REMOTE_ROOT}/{flight.path}/", target, on_bytes,
+                          ssh_options=flight_data.ssh_options(args))
     except flight_data.CopyError as exc:
         raise HostError(str(exc)) from None
 
 
 def select_for_pull(args: argparse.Namespace, flights: list[Flight], root: Path) -> tuple[list[Flight], list[Flight], list[str]]:
     notes: list[str] = []
+    chosen = selected_flights(args, flights, notes)
+    to_pull = [f for f in chosen if getattr(args, "repull", False) or local_copy(f, root) is None]
+    return to_pull, [f for f in chosen if f not in to_pull], notes
+
+
+def selected_flights(args: argparse.Namespace, flights: list[Flight], notes: list[str]) -> list[Flight]:
+    """The closed flights a pull selects (default: every flown one; --all: every one)."""
     chosen = [f for f in _filtered(args, flights) if not f.open]
     if not getattr(args, "all", False):
         chosen = [f for f in chosen if f.flown or f.unknown]
@@ -771,18 +852,254 @@ def select_for_pull(args: argparse.Namespace, flights: list[Flight], root: Path)
     if getattr(args, "latest", False):
         flown = [f for f in chosen if f.flown and not f.unknown]
         chosen = flown[-1:]
-    to_pull = [f for f in chosen if getattr(args, "repull", False) or local_copy(f, root) is None]
-    return to_pull, [f for f in chosen if f not in to_pull], notes
+    return chosen
 
 
-def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotonic) -> CommandResult:
-    if not flight_data.remote(args):
-        here = flight_data.local_root(args)
-        return _result(Outcome.SUCCESS, "III_FLIGHT_DATA_ALREADY_HERE",
-                       f"The flights are already on this computer ({flight_data.shown(here) if here else 'flight-data/'}).",
-                       action="pull", args=args,
-                       next_actions=(NextAction(("iii", "flight-data", "list"), "See the flights."),))
-    root = flight_data.local_root(args)
+# ------------------------------------------------------------ PX4 log download
+
+PX4_POLL_SECONDS = 1.0
+# Give up following the download when the Runtime API stays unreadable this long.
+PX4_STATUS_LOST_SECONDS = 60.0
+
+
+@dataclass
+class Px4Download:
+    """How the daemon's download of PX4 logs onto the runtime host went."""
+
+    outcome: str  # none | skipped | refused | done | failed | unavailable | interrupted
+    detail: str = ""
+    request: dict[str, Any] | None = None
+
+
+def download_px4_logs(args: argparse.Namespace, flights: Sequence[Flight], progress: Progress, *,
+                      clock: Callable[[], float] = time.monotonic,
+                      sleep: Callable[[float], None] = time.sleep) -> Px4Download:
+    """Have the daemon download the flights' PX4 logs still on PX4, and follow it."""
+    wanted = [f.id for f in flights if not f.unknown and f.px4_on_px4]
+    if not wanted:
+        return Px4Download("none")
+    if getattr(args, "skip_px4_download", False):
+        return Px4Download("skipped", "--skip-px4-download: the PX4 logs stay on PX4")
+    count = sum(len(f.px4_on_px4) for f in flights if f.id in wanted)
+    progress.line(f"Downloading {_plural(count, 'PX4 log')} of {_plural(len(wanted), 'flight')} from PX4 onto "
+                  f"{flight_data.where(args)} (arming is refused meanwhile).")
+    api = _api(args)
+    try:
+        reply = api.flight_data_px4_download(wanted)
+    except (RuntimeApiError, OSError, ValueError) as exc:
+        return Px4Download("unavailable", f"the Runtime API could not be asked to download the PX4 logs: {exc}")
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        error = (reply or {}).get("error") if isinstance(reply, dict) else reply
+        return Px4Download("refused", str(error or "refused"))
+    request = (reply.get("result") or {}).get("request")
+    if not request:
+        return Px4Download("none", str((reply.get("result") or {}).get("detail") or ""))
+    request_id = request.get("id")
+    last_read = clock()
+    try:
+        while True:
+            sleep(PX4_POLL_SECONDS)
+            try:
+                state = api.flight_data_status()
+                current = ((state or {}).get("px4_log") or {})
+            except (RuntimeApiError, OSError, ValueError):
+                current = {}
+            found = current.get("request") or {}
+            if found.get("id") != request_id:
+                if clock() - last_read > PX4_STATUS_LOST_SECONDS:
+                    return Px4Download("unavailable", "the PX4 log download could no longer be followed; "
+                                       "'iii flight-data status' shows it", request)
+                continue
+            last_read = clock()
+            request = found
+            line = f"  PX4 logs {int(found.get('done') or 0)}/{found.get('total') if found.get('total') is not None else '?'}"
+            if current.get("state") == "downloading" and current.get("file"):
+                fraction = float(current.get("progress") or 0.0)
+                eta = current.get("eta_seconds")
+                line += (f"  {current['file']} {_bar(fraction)} {fraction * 100:3.0f}%  "
+                         f"of {_size(int(current.get('size_bytes') or 0))}"
+                         + (f", {_duration(float(eta))} left" if eta is not None else ""))
+            else:
+                line += f"  {found.get('detail') or current.get('detail') or ''}"
+            progress.update(line)
+            if found.get("state") in ("done", "failed"):
+                progress.line(f"  PX4 logs: {found.get('detail') or found.get('state')}")
+                return Px4Download(str(found["state"]), str(found.get("error") or found.get("detail") or ""), found)
+    except KeyboardInterrupt:
+        progress.line("  Interrupted: the PX4 log download goes on on the runtime host ('iii flight-data status').")
+        return Px4Download("interrupted", "interrupted", request)
+
+
+# ----------------------------------------------------------------- the report
+
+REPORT_EDGE_SECONDS = 30.0
+BAG_GAP_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class ReportLine:
+    flight: str
+    part: str
+    ok: bool
+    text: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"flight": self.flight, "part": self.part, "result": "OK" if self.ok else "WARN", "text": self.text}
+
+
+def profile_topics(profile: str, environment: dict[str, str] | None = None) -> list[str] | None:
+    """The topics a profile's recording manifest lists; None when it records every topic."""
+    root = flight_data.workspace_root(environment)
+    if root is None:
+        return None
+    path = root / "src" / "III-Drone-Supervision" / "config" / "recording" / f"{profile}.yaml"
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(document, dict) or document.get("all_topics"):
+        return None
+    return [str(topic) for topic in document.get("topics") or []]
+
+
+def _bag_info(bag: Path) -> dict[str, Any]:
+    info = yaml.safe_load((bag / "metadata.yaml").read_text(encoding="utf-8"))
+    info = (info or {}).get("rosbag2_bagfile_information")
+    if not isinstance(info, dict):
+        raise ValueError("no rosbag2_bagfile_information")
+    return info
+
+
+def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -> tuple[bool, str]:
+    meta = flight.meta
+    bags = sorted((d for d in here.glob("rosbag*") if d.is_dir()), key=lambda d: (len(d.name), d.name))
+    if not bags:
+        return False, "no rosbag"
+    problems: list[str] = []
+    spans: list[tuple[float, float, str]] = []
+    topics: set[str] = set()
+    messages = 0
+    for bag in bags:
+        try:
+            info = _bag_info(bag)
+        except (OSError, ValueError, TypeError, yaml.YAMLError):
+            problems.append(f"{bag.name} has no readable metadata.yaml")
+            continue
+        files = list(info.get("relative_file_paths") or [])
+        broken = [name for name in files if not (bag / name).is_file() or (bag / name).stat().st_size == 0]
+        if broken:
+            problems.append(f"{bag.name}: {', '.join(broken)} missing or empty")
+        try:
+            start = int(info["starting_time"]["nanoseconds_since_epoch"]) / 1e9
+            duration = int(info["duration"]["nanoseconds"]) / 1e9
+            spans.append((start, start + duration, bag.name))
+        except (KeyError, TypeError, ValueError):
+            problems.append(f"{bag.name}: no start time or duration")
+        messages += int(info.get("message_count") or 0)
+        for entry in info.get("topics_with_message_count") or []:
+            try:
+                if int(entry.get("message_count") or 0) > 0:
+                    topics.add(str(entry["topic_metadata"]["name"]))
+            except (KeyError, TypeError, AttributeError):
+                continue
+    if spans and messages == 0:
+        problems.append("no messages")
+    spans.sort()
+    for (_, end, first), (start, _, second) in zip(spans, spans[1:]):
+        if start - end > BAG_GAP_SECONDS:
+            problems.append(f"gap of {_duration(start - end)} between {first} and {second}")
+    if len(bags) > 1:
+        problems.append(f"{len(bags)} bags (the recorder restarted)")
+    if meta.get("cut_off") or (not meta.get("ended_at") and not flight.open):
+        problems.append("cut off (power loss, crash or daemon restart)")
+    elif spans and not meta.get("clock_corrected_seconds"):
+        flight_start, flight_end = parse_time(meta.get("started_at")), parse_time(meta.get("ended_at"))
+        if flight_start and spans[0][0] - flight_start.timestamp() > REPORT_EDGE_SECONDS:
+            problems.append(f"starts {_duration(spans[0][0] - flight_start.timestamp())} after the flight")
+        if flight_end and flight_end.timestamp() - spans[-1][1] > REPORT_EDGE_SECONDS:
+            problems.append(f"ends {_duration(flight_end.timestamp() - spans[-1][1])} before the flight ended")
+    duration = sum(end - start for start, end, _ in spans)
+    text = f"{_duration(duration)}, {_plural(len(topics), 'topic')}"
+    if topics_listed:
+        absent = [topic for topic in topics_listed if topic not in topics]
+        text = f"{_duration(duration)}, {len(topics_listed) - len(absent)}/{len(topics_listed)} listed topics"
+        if absent and flight.flown:
+            problems.append(f"no messages on {', '.join(absent[:4])}" + (f" and {len(absent) - 4} more"
+                                                                          if len(absent) > 4 else ""))
+    text += f", {_plural(len(bags), 'bag')}"
+    if problems:
+        return False, text + "; " + "; ".join(problems)
+    return True, text + ", readable"
+
+
+def logs_report(here: Path) -> tuple[bool, str]:
+    logs = here / "logs"
+    nodes = sorted(p.parent.name for p in logs.glob("*/output.log")
+                   if p.parent.name != "journal" and p.stat().st_size > 0) if logs.is_dir() else []
+    journal = sorted(p.name for p in (logs / "journal").glob("*.log")) if (logs / "journal").is_dir() else []
+    problems = []
+    if not nodes:
+        problems.append("no node output")
+    if not journal:
+        problems.append("no journal copy")
+    text = f"{_plural(len(nodes), 'node log')}, " + (f"journal ({', '.join(journal)})" if journal else "no journal")
+    return (False, text + "; " + "; ".join(problems)) if problems else (True, text)
+
+
+def px4_report(flight: Flight, here: Path) -> list[tuple[bool, str]]:
+    if flight.unknown:
+        logs = sorted(here.glob("px4/**/*.ulg"))
+        return [(True, f"{_plural(len(logs), 'PX4 log')} no flight claims")]
+    if not flight.px4_logs:
+        if flight.flown:
+            return [(False, "no PX4 log listed for this flight (PX4's logs not listed yet?)")]
+        return [(True, "none (not flown)")]
+    out = []
+    for entry in flight.px4_logs:
+        name, state, size = str(entry.get("file")), px4_state(entry), int(entry.get("size") or 0)
+        if state == "pulled":
+            local = here / "px4" / name
+            if local.is_file() and (not size or local.stat().st_size == size):
+                out.append((True, f"{name} pulled ({_size(size or local.stat().st_size)})"))
+            else:
+                out.append((False, f"{name} is on the runtime host but not complete here"))
+        elif state == "missing":
+            out.append((False, f"{name} missing: PX4 no longer has it and it was never pulled"))
+        elif state == "downloading":
+            out.append((False, f"{name} still downloading on the runtime host"))
+        else:
+            out.append((False, f"{name} still on PX4 ({_size(size)}); pull again once disarmed and landed"))
+    return out
+
+
+def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None) -> list[ReportLine]:
+    label = "unattributed PX4 logs" if flight.unknown else flight.id
+    lines: list[ReportLine] = []
+    if not flight.unknown:
+        lines.append(ReportLine(label, "rosbag", *rosbag_report(flight, here, topics_listed)))
+        lines.append(ReportLine(label, "III logs", *logs_report(here)))
+    lines += [ReportLine(label, "PX4 log", ok, text) for ok, text in px4_report(flight, here)]
+    return lines
+
+
+def render_report(lines: Sequence[ReportLine]) -> list[str]:
+    out = ["Report:"]
+    current = None
+    for line in lines:
+        if line.flight != current:
+            current = line.flight
+            out.append(f"  {current}")
+        out.append(f"    {line.part:<9} {'OK' if line.ok else 'WARN':<4}  {line.text}")
+    return out
+
+
+# ------------------------------------------------------------------- pull
+
+
+def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotonic,
+         sleep: Callable[[float], None] = time.sleep) -> CommandResult:
+    remote = flight_data.remote(args)
+    root = flight_data.local_root(args) if remote else (flight_data.local_root(args) or Path(_root(args)))
     if root is None:
         return _result(Outcome.USAGE_ERROR, "III_FLIGHT_DATA_NO_WORKSPACE", "No III workspace found for flight-data/.",
                        action="pull", args=args,
@@ -792,23 +1109,57 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
         flights, _ = read_flights(args)
     except HostError as exc:
         return _unavailable("pull", args, exc)
-    to_pull, skipped, notes = select_for_pull(args, flights, root)
+    notes: list[str] = []
+    chosen = selected_flights(args, flights, notes)
     findings = [Finding("III_FLIGHT_DATA_NOT_PULLED", note, severity="warning") for note in notes]
-    shown = flight_data.shown(root)
-    if not to_pull:
-        removed = drop_stale_copies(flights, root)
-        findings += [Finding("III_FLIGHT_DATA_STALE_COPY_REMOVED", line, severity="info") for line in removed]
-        summary = (f"Nothing to pull: the {_plural(len(skipped), 'selected flight')} "
-                   f"{'is' if len(skipped) == 1 else 'are'} already in {shown}."
-                   if skipped else "No closed flight matches the selection.")
-        return _result(Outcome.WARNING if notes else Outcome.SUCCESS, "III_FLIGHT_DATA_UP_TO_DATE", summary,
-                       action="pull", args=args, findings=findings, terminal="Use --repull to copy a flight again.")
     progress = Progress(getattr(args, "_iii_progress_stream", None), clock=clock)
-    progress.line(f"Pulling {_plural(len(to_pull), 'flight')} ({_size(sum(f.size for f in to_pull))}) from "
-                  f"{flight_data.host(args)} into {shown}" + (f"; {len(skipped)} already there" if skipped else "") + ".")
-    started = clock()
+
+    # 1. PX4's logs onto the runtime host (the daemon), then the copy.
+    download = download_px4_logs(args, chosen, progress, clock=clock, sleep=sleep)
+    if download.outcome == "refused":
+        return _result(Outcome.REJECTED, "III_FLIGHT_DATA_PX4_DOWNLOAD_REFUSED",
+                       f"PX4 log download refused: {download.detail}. Nothing was pulled.",
+                       action="pull", args=args,
+                       findings=(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_REFUSED",
+                                         "PX4 logs are downloaded only while the aircraft is disarmed and landed "
+                                         f"and III's PX4 arming check runs: {download.detail}"),),
+                       next_actions=(NextAction(("iii", "flight-data", "pull", *_pull_selection(args)),
+                                                "Pull again once the aircraft is disarmed and landed."),
+                                     NextAction(("iii", "flight-data", "pull", *_pull_selection(args),
+                                                 "--skip-px4-download"),
+                                                "Copy the flights now and leave their PX4 logs on PX4.")),
+                       payload={"px4_download": {"outcome": download.outcome, "detail": download.detail}})
+    if download.outcome == "interrupted":
+        return _result(Outcome.INTERRUPTED, "III_FLIGHT_DATA_PULL_INTERRUPTED",
+                       "The pull was interrupted while PX4's logs downloaded on the runtime host.",
+                       action="pull", args=args,
+                       next_actions=(NextAction(("iii", "flight-data", "pull", *_pull_selection(args)),
+                                                "Pull again once the download is done."),))
+    if download.outcome in ("failed", "unavailable"):
+        findings.append(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_FAILED", f"PX4 log download: {download.detail}",
+                                severity="warning"))
+    elif download.outcome == "skipped":
+        findings.append(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_SKIPPED", download.detail, severity="warning"))
+    if download.outcome not in ("none", "skipped"):
+        try:  # the flights again: their PX4 logs and files changed
+            flights, _ = read_flights(args)
+        except HostError as exc:
+            return _unavailable("pull", args, exc)
+        by_path = {f.path: f for f in flights}
+        chosen = [by_path.get(f.path, f) for f in chosen]
+
+    # 2. The copy here (SIM: the flights are already here).
     pulled: list[Flight] = []
     failed: list[tuple[Flight, str]] = []
+    removed: list[str] = []
+    started = clock()
+    to_pull = [f for f in chosen if remote and (getattr(args, "repull", False) or local_copy(f, root) is None)]
+    skipped = [f for f in chosen if f not in to_pull]
+    shown = flight_data.shown(root)
+    if to_pull:
+        progress.line(f"Pulling {_plural(len(to_pull), 'flight')} ({_size(sum(f.size for f in to_pull))}) from "
+                      f"{flight_data.host(args)} into {shown}" + (f"; {len(skipped)} already there" if skipped else "")
+                      + ".")
     width = len(str(len(to_pull)))
     try:
         for index, flight in enumerate(to_pull, start=1):
@@ -831,34 +1182,85 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                 progress.line(f"{prefix}  FAILED: {exc}")
                 continue
             pulled.append(flight)
-            note = "  (a PX4 log is still downloading on the host; pull again later)" if flight.px4_downloading else ""
-            progress.line(f"{prefix}  {_size(flight.size):>9} in {_duration(clock() - began)}{note}")
+            progress.line(f"{prefix}  {_size(flight.size):>9} in {_duration(clock() - began)}")
     except KeyboardInterrupt:
         progress.line("  Interrupted; the flight in progress is partly copied and completes next time.")
         return _result(Outcome.INTERRUPTED, "III_FLIGHT_DATA_PULL_INTERRUPTED", "The pull was interrupted.",
                        action="pull", args=args, next_actions=(NextAction(("iii", "flight-data", "pull"), "Pull the rest."),))
     findings += [Finding("III_FLIGHT_DATA_PULL_FAILED", f"{f.path}: {why}") for f, why in failed]
-    removed = drop_stale_copies(flights, root)
-    for line in removed:
-        progress.line(f"  {line}")
-    findings += [Finding("III_FLIGHT_DATA_STALE_COPY_REMOVED", line, severity="info") for line in removed]
-    findings += [Finding("III_FLIGHT_DATA_PX4_LOG_PENDING", f"{f.id}: a PX4 log is still downloading on the host",
-                         severity="warning") for f in pulled if f.px4_downloading]
-    summary = (f"Pulled {_plural(len(pulled), 'flight')} ({_size(sum(f.size for f in pulled))}) into {shown} "
-               f"in {_duration(clock() - started)}" + (f"; {len(skipped)} were already there" if skipped else "") + ".")
+    if remote:
+        removed = drop_stale_copies(flights, root)
+        for line in removed:
+            progress.line(f"  {line}")
+        findings += [Finding("III_FLIGHT_DATA_STALE_COPY_REMOVED", line, severity="info") for line in removed]
+
+    # 3. The report: every part of every selected flight here.
+    failed_paths = {f.path for f, _ in failed}
+    topics_cache: dict[str, list[str] | None] = {}
+    report: list[ReportLine] = []
+    for flight in chosen:
+        if flight.path in failed_paths:
+            report.append(ReportLine(flight.id, "copy", False, "not copied (see the problems)"))
+            continue
+        if flight.profile not in topics_cache:
+            topics_cache[flight.profile] = profile_topics(flight.profile, flight_data.environment(args))
+        report += flight_report(flight, root / flight.path, topics_cache[flight.profile])
+    warnings = [line for line in report if not line.ok]
+    display = "\n".join(render_report(report)) if report else ""
+    if warnings:
+        findings.append(Finding("III_FLIGHT_DATA_INCOMPLETE",
+                                f"{_plural(len(warnings), 'part')} of the selected flights missing, cut off or "
+                                "still on PX4 (WARN in the report)", severity="warning"))
+
+    if not chosen:
+        summary = "No closed flight matches the selection."
+    elif remote:
+        summary = (f"Pulled {_plural(len(pulled), 'flight')} ({_size(sum(f.size for f in pulled))}) into {shown} "
+                   f"in {_duration(clock() - started)}" + (f"; {len(skipped)} already there" if skipped else "") + ".")
+    else:
+        summary = f"The flights are on this computer ({shown}); {_plural(len(chosen), 'flight')} checked."
+    if remote and chosen and not to_pull and not failed:
+        code_override = "III_FLIGHT_DATA_UP_TO_DATE"
+        summary = (f"Nothing to copy: the {_plural(len(skipped), 'selected flight')} "
+                   f"{'is' if len(skipped) == 1 else 'are'} already in {shown}.")
+    else:
+        code_override = None
     if failed and pulled:
         outcome, code = Outcome.PARTIAL, "III_FLIGHT_DATA_PULL_PARTIAL"
     elif failed:
         outcome, code, summary = Outcome.FAILED, "III_FLIGHT_DATA_PULL_FAILED", f"No flight was pulled from {flight_data.host(args)}."
     else:
-        outcome = Outcome.WARNING if (notes or any(f.px4_downloading for f in pulled)) else Outcome.SUCCESS
-        code = "III_FLIGHT_DATA_PULLED"
-    return _result(outcome, code, summary, action="pull", args=args, findings=findings,
-                   next_actions=(NextAction(("iii", "flight-data", "pull"), "Retry."),) if failed else (),
+        outcome = Outcome.WARNING if (notes or warnings or download.outcome in ("failed", "unavailable", "skipped")) \
+            else Outcome.SUCCESS
+        code = code_override or ("III_FLIGHT_DATA_PULLED" if remote else "III_FLIGHT_DATA_ALREADY_HERE")
+    actions: tuple[NextAction, ...] = ()
+    if failed:
+        actions = (NextAction(("iii", "flight-data", "pull"), "Retry."),)
+    elif any("still on PX4" in line.text for line in warnings):
+        actions = (NextAction(("iii", "flight-data", "pull", *_pull_selection(args)),
+                              "Pull again (disarmed and landed) to download the PX4 logs still on PX4."),)
+    return _result(outcome, code, summary, action="pull", args=args, findings=findings, display=display,
+                   next_actions=actions,
                    terminal="The flights are on this computer; the host keeps its copies.",
                    payload={"destination": str(root), "pulled": [f.path for f in pulled],
                             "skipped": [f.path for f in skipped], "removed": removed,
-                            "failed": [{"path": f.path, "error": why} for f, why in failed]})
+                            "failed": [{"path": f.path, "error": why} for f, why in failed],
+                            "px4_download": {"outcome": download.outcome, "detail": download.detail,
+                                             "request": download.request},
+                            "report": [line.as_dict() for line in report]})
+
+
+def _pull_selection(args: argparse.Namespace) -> tuple[str, ...]:
+    selection: list[str] = []
+    if getattr(args, "latest", False):
+        selection.append("--latest")
+    if getattr(args, "all", False):
+        selection.append("--all")
+    for name in getattr(args, "name", None) or []:
+        selection += ["--name", name]
+    if getattr(args, "since", None):
+        selection += ["--since", args.since]
+    return tuple(selection)
 
 
 # ------------------------------------------------------------------- clear
@@ -941,7 +1343,7 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         sub.add_argument("--since", help="only flights started on or after this UTC date or time (YYYY-MM-DD)")
 
     status_parser = subparsers.add_parser(
-        "status", help="the open flight, recording, PX4 link, PX4 log download, auto stop and storage")
+        "status", help="the open flight, recording, PX4 link, PX4 logs (on PX4, downloading, missing) and storage")
     status_parser.set_defaults(func=status, _iii_mutating=False)
 
     list_parser = subparsers.add_parser(
@@ -958,13 +1360,17 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     mirror(info_parser)
 
     pull_parser = subparsers.add_parser(
-        "pull", help="copy closed flights to the same path under flight-data/ here (default: every flown one not here)")
+        "pull", help="download the flights' PX4 logs onto the host, copy closed flights here (default: every flown "
+                     "one) and report each flight's rosbag, III logs and PX4 logs")
     pull_parser.set_defaults(func=pull, _iii_mutating=False)
     pull_parser.add_argument("--latest", action="store_true", help="only the newest flown flight")
     pull_parser.add_argument("--name", action="append", help="a flight by id or path (repeatable)")
-    pull_parser.add_argument("--all", action="store_true", help="include flights that were not flown")
+    pull_parser.add_argument("--all", action="store_true",
+                             help="every closed flight, flown or not (the end of the day)")
     window(pull_parser)
     pull_parser.add_argument("--repull", action="store_true", help="copy selected flights again even if here")
+    pull_parser.add_argument("--skip-px4-download", action="store_true",
+                             help="copy without downloading PX4 logs still on PX4 first (e.g. while flying)")
     mirror(pull_parser)
 
     clear_parser = subparsers.add_parser(

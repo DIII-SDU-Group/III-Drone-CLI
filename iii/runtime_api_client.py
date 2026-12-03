@@ -86,6 +86,17 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/flight-data/status")
 
+    def flight_data_px4_download(self, flights: list[str]) -> dict[str, Any]:
+        """Ask the system daemon to download these flights' PX4 logs still on PX4.
+
+        The daemon's answer as-is: ``{"ok": true, "result": {"request": ...}}``
+        or ``{"ok": false, "code", "error"}`` (refused unless the aircraft is
+        disarmed and landed). ``flight_data_status()['px4_log']['request']``
+        follows the download.
+        """
+
+        return self._request("POST", "/cli/flight-data/px4-download", {"flights": list(flights)})
+
     def px4_parameter_baseline(self) -> dict[str, Any]:
         """Compare the flight controller's parameters with the profile's baseline."""
 

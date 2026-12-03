@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from iii import flight_data, flight_data_commands as fdc, runtime_routing, vehicle_gate
+from iii import flight_data, flight_data_commands as fdc, host_resolution, runtime_routing, vehicle_gate
 from iii.flight_data_commands import Flight
 from iii.result import Outcome
 
@@ -52,9 +52,26 @@ def _write(root, flight):
         path.write_bytes(b"\0" * size)
 
 
-def _fake_host(monkeypatch, flights):
+class _Api:
+    """The Runtime API's flight data endpoints: a download request and the status that follows it."""
+
+    def __init__(self, reply=None, states=()):
+        self.requests = []
+        self.reply = reply or {"ok": True, "result": {"request": None, "detail": "nothing on PX4"}}
+        self.states = list(states)
+
+    def flight_data_px4_download(self, flights):
+        self.requests.append(list(flights))
+        return self.reply
+
+    def flight_data_status(self):
+        return self.states.pop(0) if len(self.states) > 1 else (self.states[0] if self.states else {})
+
+
+def _fake_host(monkeypatch, flights, api=None):
     copied = []
     monkeypatch.setattr(fdc, "read_flights", lambda args: (list(flights), NOW))
+    monkeypatch.setattr(fdc, "_api", lambda args: api or _Api())
 
     def copy(args, flight, target, on_bytes):
         copied.append(flight.path)
@@ -96,7 +113,7 @@ def test_segments_from_the_timeline():
     kinds = [(s.kind, s.detail) for s in fdc.segments(meta, events)]
     assert kinds[0] == ("ground", "before the first arm")
     assert ("airborne", "") in kinds and ("mission", "opti-track-hover (done)") in kinds
-    assert ("PX4 log", "2026-12-02_10-05-00Z.ulg staged") in kinds
+    assert ("PX4 log", "2026-12-02_10-05-00Z.ulg pulled") in kinds
     ground = fdc.segments(meta, [])[0]
     assert ground.detail == "never armed"
 
@@ -108,22 +125,26 @@ def test_list_marks_not_flown_and_downloading(monkeypatch, tmp_path):
     human = result.render_human()
     rows = {line.split()[0]: line for line in human.splitlines() if line.startswith("2026-")}
     assert "not flown" in rows[IDLE.id] and rows[EARLY.id].endswith("yes")
-    assert "0 + downloading" in rows[LATE.id] and "so far no" in rows[OPEN.id]
-    assert "still downloading" in human
+    assert "1 downloading" in rows[LATE.id] and "1 pulled" in rows[EARLY.id] and "so far no" in rows[OPEN.id]
     assert result.summary.startswith("2 flown flights and 2 not flown on pi.example")
 
 
 def test_pull_takes_closed_flown_flights_and_says_what_is_pending(monkeypatch, tmp_path):
-    copied = _fake_host(monkeypatch, [EARLY, IDLE, LATE, OPEN])
-    result = fdc.pull(_args(tmp_path))
+    api = _Api()
+    copied = _fake_host(monkeypatch, [EARLY, IDLE, LATE, OPEN], api)
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
     assert copied == [EARLY.path, LATE.path]  # not flown and open are left
+    assert api.requests == [[LATE.id]]  # only LATE has a log not on the host yet
     assert result.outcome is Outcome.WARNING
-    assert any(f.code == "III_FLIGHT_DATA_PX4_LOG_PENDING" for f in result.findings)
+    assert any(f.code == "III_FLIGHT_DATA_INCOMPLETE" for f in result.findings)
+    report = {(line["flight"], line["part"]): line for line in result.payload["report"]}
+    assert report[(LATE.id, "PX4 log")]["result"] == "WARN"
+    assert "still downloading" in report[(LATE.id, "PX4 log")]["text"]
     copied.clear()
-    assert fdc.pull(_args(tmp_path, all=True)).code == "III_FLIGHT_DATA_PULLED"
+    assert fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None).code == "III_FLIGHT_DATA_PULLED"
     assert copied == [IDLE.path]
     copied.clear()
-    fdc.pull(_args(tmp_path, latest=True, repull=True))
+    fdc.pull(_args(tmp_path, latest=True, repull=True), sleep=lambda s: None)
     assert copied == [LATE.path]
 
 
@@ -189,7 +210,7 @@ def test_pull_removes_a_px4_log_the_host_renamed(monkeypatch, tmp_path):
 
 
 def test_sim_flights_are_already_here(tmp_path):
-    result = fdc.pull(_args(tmp_path, runtime_target="sim"))
+    result = fdc.pull(_args(tmp_path, runtime_target="sim", remote=False))
     assert result.code == "III_FLIGHT_DATA_ALREADY_HERE"
     assert not flight_data.remote(_args(tmp_path, runtime_target="sim"))
     assert flight_data.remote(_args(tmp_path))
@@ -214,33 +235,42 @@ def test_status_shows_the_download_and_the_flight():
         "recording": {"active": True, "size_bytes": 2_000_000, "topic_count": 31},
         "px4_link": {"connected": True},
         "px4_log": {"state": "downloading", "blocking": True, "file": "2026-12-02_12-01-00Z.ulg", "progress": 0.4,
-                    "eta_seconds": 20, "pending_count": 3},
-        "auto_stop": {"enabled": True, "last": None},
+                    "eta_seconds": 20, "pending_count": 3, "pending_bytes": 48_000_000, "missing_count": 0,
+                    "request": {"id": "7-1", "state": "running", "done": 1, "total": 3},
+                    "sd_card": {"dirs_max": 0, "free_bytes": 28e9, "total_bytes": 31e9, "log_count": 12,
+                                "listed_bytes": 9e8}},
         "storage": {"used_bytes": 5e9, "budget_bytes": 40e9, "free_bytes": 70e9},
     }
     state["last_flight"] = {"id": "2026-12-02_12-00-00Z", "started_at": "2026-12-02T12:00:00Z",
                             "ended_at": "2026-12-02T12:59:00Z", "end_reason": "cut", "flown": True, "takeoffs": 1,
                             "airborne_seconds": 25, "missions": [],
-                            "px4_logs": [{"file": "2026-12-02_12-01-00Z.ulg", "size": 10, "state": "downloading"}]}
+                            "px4_logs": [{"file": "2026-12-02_12-01-00Z.ulg", "size": 10, "state": "downloading"},
+                                         {"file": "2026-12-02_12-30-00Z.ulg", "size": 10, "state": "on_px4"}]}
     state["flight"]["clock_synchronized"] = False
     summary, lines, problems = fdc.render_status(state, NOW)
     text = "\n".join(lines)
-    assert summary == "Flight 2026-12-02_13-00-00Z open; a PX4 log is downloading."
+    assert summary == "Flight 2026-12-02_13-00-00Z open; a PX4 log is downloading (arming refused)."
     assert ("Last flight: 2026-12-02_12-00-00Z 12:00:00-12:59:00 UTC: flown, 1 takeoff, 25 s airborne; "
-            "PX4 logs 0 + 1 downloading") in text
+            "PX4 logs: 1 downloading, 1 on PX4") in text
     assert "clock not synchronized yet" in text
+    assert "3 on PX4 not pulled yet (48.0 MB)" in text
     assert "downloading 2026-12-02_12-01-00Z.ulg" in text and "40%" in text and "20 s left" in text
-    assert "III commands wait for it" in text and "3 older log(s) to back-fill" in text
+    assert "download request 7-1: running, 1/3 log(s)" in text
+    assert "Arming:      refused by III's PX4 arming check" in text
+    assert "PX4 SD card: 28.0 GB free of 31.0 GB; SDLOG_DIRS_MAX 0 (no limit); 12 logs" in text
+    assert "Auto stop" not in text
     assert "5.0 GB of 40.0 GB" in text and problems == []
 
 
-def test_status_names_where_the_last_log_was_staged():
-    state = {"px4_log": {"state": "idle", "last_staged": {"file": "a.ulg", "flight_id": None}}}
-    _, lines, _ = fdc.render_status(state, NOW)
-    assert "last staged a.ulg into unknown/px4 (no flight)" in "\n".join(lines)
-    state["px4_log"]["last_staged"]["flight_id"] = "2026-12-02_12-00-00Z"
-    _, lines, _ = fdc.render_status(state, NOW)
-    assert "last staged a.ulg into 2026-12-02_12-00-00Z" in "\n".join(lines)
+def test_status_warns_about_rotation_and_missing_logs():
+    state = {"px4_log": {"state": "idle", "pending_count": 2, "missing_count": 1,
+                         "warning": "2 PX4 log(s) still on PX4 may be deleted at PX4's next boot",
+                         "last_pulled": {"file": "a.ulg", "flight_id": "2026-12-02_12-00-00Z"}}}
+    summary, lines, problems = fdc.render_status(state, NOW)
+    assert "last pulled a.ulg into 2026-12-02_12-00-00Z" in "\n".join(lines)
+    assert problems[0].startswith("2 PX4 log(s) still on PX4 may be deleted")
+    assert any("missing" in problem for problem in problems)
+    assert summary == "No flight open; 2 PX4 log(s) on PX4 not pulled yet."
 
 
 def test_the_vehicle_gate_waits_for_the_px4_log(monkeypatch):
@@ -295,3 +325,144 @@ def test_the_host_helper_reads_and_deletes_flights(tmp_path):
     outcome = helper("delete", str(root), *listed)
     assert outcome["deleted"] == ["opti_track/2026-12-02/2026-12-02_10-00-00Z", "opti_track/unknown"]
     assert outcome["refused"] == [["opti_track/2026-12-02/2026-12-02_11-00-00Z", "it is the open flight"]]
+
+
+def _bag(directory, *, start_s, duration_s, topics):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "rosbag_0.mcap").write_bytes(b"\0" * 100)
+    info = {"rosbag2_bagfile_information": {
+        "relative_file_paths": ["rosbag_0.mcap"], "message_count": 10 * len(topics),
+        "starting_time": {"nanoseconds_since_epoch": int(start_s * 1e9)},
+        "duration": {"nanoseconds": int(duration_s * 1e9)},
+        "topics_with_message_count": [{"topic_metadata": {"name": t}, "message_count": 10} for t in topics],
+    }}
+    (directory / "metadata.yaml").write_text(json.dumps(info))
+
+
+def _complete_flight(root, fid, *, px4_state="pulled", cut_off=False):
+    from datetime import datetime, timezone
+
+    start = datetime.strptime(fid, "%Y-%m-%d_%H-%M-%SZ").replace(tzinfo=timezone.utc).timestamp()
+    meta = {"id": fid, "started_at": f"{fid[:10]}T{fid[11:13]}:{fid[14:16]}:{fid[17:19]}Z", "takeoffs": 1,
+            "flown": True, "px4_logs": [{"file": "2026-12-02_10-00-05Z.ulg", "size": 40, "state": px4_state}]}
+    if cut_off:
+        meta["cut_off"] = True
+    else:
+        meta.update(ended_at=f"{fid[:10]}T{fid[11:13]}:{int(fid[14:16]) + 10:02d}:{fid[17:19]}Z", end_reason="cut")
+    here = root / "opti_track" / fid[:10] / fid
+    _bag(here / "rosbag", start_s=start + 1, duration_s=598 if not cut_off else 100, topics=["/tf", "/mission/status"])
+    for node in ("mission_executor", "tf"):
+        (here / "logs" / node).mkdir(parents=True)
+        (here / "logs" / node / "output.log").write_text("x\n")
+    (here / "logs" / "journal").mkdir()
+    (here / "logs" / "journal" / "system_daemon.log").write_text("x\n")
+    if px4_state == "pulled":
+        (here / "px4").mkdir()
+        (here / "px4" / "2026-12-02_10-00-05Z.ulg").write_bytes(b"\0" * 40)
+    files = tuple(sorted((str(p.relative_to(here)), p.stat().st_size) for p in here.rglob("*") if p.is_file()))
+    return Flight(path=f"opti_track/{fid[:10]}/{fid}", open=False, files=files, size=sum(n for _, n in files),
+                  partial=False, meta=meta)
+
+
+def test_pull_downloads_the_px4_logs_first_then_reports_every_part(monkeypatch, tmp_path):
+    mirror = tmp_path / "mirror"
+    on_px4 = _complete_flight(tmp_path / "before", "2026-12-02_10-00-00Z", px4_state="on_px4")
+    pulled = _complete_flight(mirror, "2026-12-02_10-00-00Z")  # as the host has it after the download
+    reads = [[on_px4], [pulled]]
+    monkeypatch.setattr(fdc, "read_flights", lambda args: (reads.pop(0) if len(reads) > 1 else reads[0], NOW))
+    running = {"px4_log": {"state": "downloading", "file": "2026-12-02_10-00-05Z.ulg", "progress": 0.5,
+                           "request": {"id": "9-1", "state": "running", "done": 0, "total": 1}}}
+    done = {"px4_log": {"state": "idle", "request": {"id": "9-1", "state": "done", "done": 1, "total": 1,
+                                                     "detail": "1 PX4 log(s) pulled"}}}
+    api = _Api({"ok": True, "result": {"request": {"id": "9-1", "state": "queued"}}}, [running, done])
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    monkeypatch.setattr(fdc, "copy_flight", lambda *a: pytest.fail("already complete here"))
+    monkeypatch.setattr(fdc, "profile_topics", lambda profile, env=None: ["/tf", "/mission/status"])
+
+    result = fdc.pull(_args(tmp_path, latest=True), sleep=lambda s: None)
+
+    assert api.requests == [["2026-12-02_10-00-00Z"]]
+    assert result.outcome is Outcome.SUCCESS, result.render_human()
+    human = result.render_human()
+    assert "rosbag    OK    9 min 58 s, 2/2 listed topics, 1 bag, readable" in human
+    assert "III logs  OK    2 node logs, journal (system_daemon.log)" in human
+    assert "PX4 log   OK    2026-12-02_10-00-05Z.ulg pulled" in human
+    assert human.rstrip().splitlines()[-1].startswith("Result: OK")
+
+
+def test_a_pull_is_refused_while_the_aircraft_is_armed(monkeypatch, tmp_path):
+    flight = _complete_flight(tmp_path / "host", "2026-12-02_10-00-00Z", px4_state="on_px4")
+    api = _Api({"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": "the aircraft is armed"})
+    copied = _fake_host(monkeypatch, [flight], api)
+
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+
+    assert result.outcome is Outcome.REJECTED and copied == []
+    assert result.summary == "PX4 log download refused: the aircraft is armed. Nothing was pulled."
+    assert "--skip-px4-download" in result.render_human()
+    # --skip-px4-download copies and reports the log as still on PX4.
+    result = fdc.pull(_args(tmp_path, skip_px4_download=True), sleep=lambda s: None)
+    assert copied == [flight.path] and api.requests == [[flight.id]]
+    assert result.outcome is Outcome.WARNING
+    assert any("still on PX4" in line["text"] for line in result.payload["report"])
+
+
+def test_the_report_warns_about_cut_off_missing_and_on_px4(tmp_path):
+    flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z", px4_state="missing", cut_off=True)
+    lines = fdc.flight_report(flight, tmp_path / flight.path, ["/tf", "/mission/status", "/fmu/out/vehicle_status_v1"])
+    by_part = {line.part: line for line in lines}
+    assert not by_part["rosbag"].ok and "cut off" in by_part["rosbag"].text
+    assert "2/3 listed topics" in by_part["rosbag"].text and "/fmu/out/vehicle_status_v1" in by_part["rosbag"].text
+    assert by_part["III logs"].ok
+    assert not by_part["PX4 log"].ok and "missing" in by_part["PX4 log"].text
+    # A second bag after a gap (the recorder restarted).
+    here = tmp_path / flight.path
+    _bag(here / "rosbag_2", start_s=parse_start(flight) + 300, duration_s=10, topics=["/tf"])
+    ok, text = fdc.rosbag_report(flight, here, None)
+    assert not ok and "2 bags" in text and "gap of" in text
+    (here / "rosbag" / "metadata.yaml").unlink()
+    ok, text = fdc.rosbag_report(flight, here, None)
+    assert "rosbag has no readable metadata.yaml" in text
+
+
+def parse_start(flight):
+    return fdc.parse_time(flight.meta["started_at"]).timestamp()
+
+
+def test_flight_data_uses_the_last_known_address_of_an_unresolvable_local_name(monkeypatch, tmp_path):
+    monkeypatch.setattr(host_resolution, "resolve",
+                        lambda host, note=None: host_resolution.ResolvedHost(host, "192.168.10.71"))
+    args = _args(tmp_path, runtime_host="iii.local")
+    options = flight_data.ssh_options(args)
+    assert "HostName=192.168.10.71" in options and "HostKeyAlias=iii.local" in options
+    assert "BatchMode=yes" in options
+    assert fdc._api(args).base_url == "http://192.168.10.71:8765"
+
+    commands = []
+
+    class Done:
+        stdout = json.dumps({"now": NOW, "flights": []})
+        stderr = ""
+        returncode = 0
+
+    monkeypatch.setattr(fdc.subprocess, "run", lambda command, **kw: commands.append(command) or Done())
+    fdc.read_flights(args)
+    assert commands[0][:2] == ["ssh", "-T"] and "HostName=192.168.10.71" in commands[0]
+    assert "iii@iii.local" in commands[0]  # the name: the host key stays the name's
+
+    class Process:
+        def __init__(self, command, **kw):
+            commands.append(command)
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(flight_data.subprocess, "Popen", Process)
+    flight_data.rsync("iii@iii.local", "/x/", tmp_path / "t", lambda n: None, ssh_options=options)
+    shell = commands[-1][commands[-1].index("-e") + 1]
+    assert "HostName=192.168.10.71" in shell and "HostKeyAlias=iii.local" in shell

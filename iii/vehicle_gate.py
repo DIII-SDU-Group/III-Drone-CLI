@@ -124,10 +124,11 @@ def evaluate(
 
 
 def px4_log_download_refusal(host: str, port: str) -> str | None:
-    """Why to wait: the system daemon is downloading the PX4 log of the flight that just ended.
+    """Why to wait: the system daemon is downloading PX4 logs ('iii flight-data pull').
 
-    A restart would cut that download; it takes about a minute. An older API
-    without flight data, or one that does not answer, does not block.
+    A restart would cut that download (and stop III's arming check that holds
+    the aircraft on the ground meanwhile). An older API without flight data,
+    or one that does not answer, does not block.
     """
     try:
         state = RuntimeApiClient(base_url=f"http://{host}:{port}", timeout_seconds=4.0).flight_data_status()
@@ -163,7 +164,7 @@ def rejection(command: str, gate: RestartGate, *, target: str) -> CommandResult:
                 GATE_REJECTED,
                 gate.reason
                 + (
-                    (". --force cuts the download (it resumes after the next flight)." if downloading else
+                    (". --force cuts the download (its logs stay on PX4; pull them again later)." if downloading else
                      ". Power the flight controller and check its MAVLink link, or pass "
                      "--force when you know the aircraft is disarmed on the ground.")
                     if overridable
