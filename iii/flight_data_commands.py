@@ -13,15 +13,19 @@ A flight without a takeoff is "not flown": kept, marked, and skipped by
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Sequence
+
+import yaml
 
 from . import flight_data
 from .flight_data import SSH_OPTIONS, Progress, _bar, _duration, _mb
@@ -288,6 +292,110 @@ def read_timeline(args: argparse.Namespace, flight: Flight) -> tuple[dict[str, A
 
 def delete_on_host(args: argparse.Namespace, paths: Sequence[str]) -> dict[str, Any]:
     return _run_helper(args, ["delete", _root(args), *paths], "deleting flights")
+
+
+def _renamed_from(flight_dir: Path) -> set[str]:
+    """The earlier ids of a flight: its timeline's ``flight_renamed`` events."""
+    try:
+        lines = (flight_dir / "timeline.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    origins = set()
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "flight_renamed" and event.get("previous_id"):
+            origins.add(str(event["previous_id"]))
+    return origins
+
+
+def _local_bags(flight_dir: Path) -> set[tuple[str, int]]:
+    return {(p.relative_to(flight_dir).as_posix(), p.stat().st_size) for p in flight_dir.glob("rosbag*/*.mcap")}
+
+
+def stale_renamed_copies(flights: list[Flight], root: Path) -> list[tuple[Path, Flight]]:
+    """Copies here of flights the host has renamed (re-dated) since they were pulled.
+
+    A copy is the same flight as a host flight when both come from the same
+    earlier id (``flight_renamed``), follow the same flight (``previous``) and
+    hold the same bag files; the host no longer has the copy's path.
+    """
+    on_host = {f.path for f in flights}
+    renamed = []
+    for flight in flights:
+        if flight.unknown or flight.open:
+            continue
+        origins = _renamed_from(root / flight.path)
+        if origins:
+            bags = {(name, size) for name, size in flight.files if name.startswith("rosbag") and name.endswith(".mcap")}
+            renamed.append((flight, origins, bags))
+    stale = []
+    for record in sorted(root.glob("*/*/*/flight.yaml")):
+        local = record.parent
+        if local.relative_to(root).as_posix() in on_host:
+            continue
+        try:
+            meta = yaml.safe_load(record.read_text(encoding="utf-8")) or {}
+            bags = _local_bags(local)
+        except (OSError, yaml.YAMLError):
+            continue
+        origins = _renamed_from(local) | {local.name}
+        for flight, host_origins, host_bags in renamed:
+            if (flight.profile == local.parts[-3] and origins & host_origins
+                    and meta.get("previous") == flight.meta.get("previous") and bags == host_bags):
+                stale.append((local, flight))
+                break
+    return stale
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with a.open("rb") as first, b.open("rb") as second:
+            while True:
+                left, right = first.read(1 << 20), second.read(1 << 20)
+                if left != right:
+                    return False
+                if not left:
+                    return True
+    except OSError:
+        return False
+
+
+def stale_renamed_logs(flights: list[Flight], root: Path) -> list[tuple[Path, str]]:
+    """PX4 logs here under a name the host renamed (to the log's creation time):
+    the same file is here under its host name too."""
+    stale = []
+    for flight in flights:
+        here = root / flight.path
+        host = {name for name, _ in flight.files if name.startswith("px4/") and name.endswith(".ulg")}
+        if not host or not (here / "px4").is_dir():
+            continue
+        for local in sorted((here / "px4").rglob("*.ulg")):
+            name = local.relative_to(here).as_posix()
+            if name in host:
+                continue
+            twin = next((other for other in sorted(host) if _same_file(local, here / other)), None)
+            if twin is not None:
+                stale.append((local, twin.split("/", 1)[1]))
+    return stale
+
+
+def drop_stale_copies(flights: list[Flight], root: Path) -> list[str]:
+    """Delete stale copies of flights and PX4 logs the host renamed; one line per copy."""
+    lines = []
+    for local, flight in stale_renamed_copies(flights, root):
+        shutil.rmtree(local)
+        with contextlib.suppress(OSError):
+            local.parent.rmdir()  # an emptied date folder
+        lines.append(f"removed {local.relative_to(root).as_posix()}: the host renamed it to {flight.id}")
+    for local, name in stale_renamed_logs(flights, root):
+        local.unlink()
+        lines.append(f"removed {local.relative_to(root).as_posix()}: the host renamed it to {name}")
+    return lines
 
 
 def local_copy(flight: Flight, root: Path | None) -> Path | None:
@@ -688,6 +796,8 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
     findings = [Finding("III_FLIGHT_DATA_NOT_PULLED", note, severity="warning") for note in notes]
     shown = flight_data.shown(root)
     if not to_pull:
+        removed = drop_stale_copies(flights, root)
+        findings += [Finding("III_FLIGHT_DATA_STALE_COPY_REMOVED", line, severity="info") for line in removed]
         summary = (f"Nothing to pull: the {_plural(len(skipped), 'selected flight')} "
                    f"{'is' if len(skipped) == 1 else 'are'} already in {shown}."
                    if skipped else "No closed flight matches the selection.")
@@ -728,6 +838,10 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
         return _result(Outcome.INTERRUPTED, "III_FLIGHT_DATA_PULL_INTERRUPTED", "The pull was interrupted.",
                        action="pull", args=args, next_actions=(NextAction(("iii", "flight-data", "pull"), "Pull the rest."),))
     findings += [Finding("III_FLIGHT_DATA_PULL_FAILED", f"{f.path}: {why}") for f, why in failed]
+    removed = drop_stale_copies(flights, root)
+    for line in removed:
+        progress.line(f"  {line}")
+    findings += [Finding("III_FLIGHT_DATA_STALE_COPY_REMOVED", line, severity="info") for line in removed]
     findings += [Finding("III_FLIGHT_DATA_PX4_LOG_PENDING", f"{f.id}: a PX4 log is still downloading on the host",
                          severity="warning") for f in pulled if f.px4_downloading]
     summary = (f"Pulled {_plural(len(pulled), 'flight')} ({_size(sum(f.size for f in pulled))}) into {shown} "
@@ -743,7 +857,7 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                    next_actions=(NextAction(("iii", "flight-data", "pull"), "Retry."),) if failed else (),
                    terminal="The flights are on this computer; the host keeps its copies.",
                    payload={"destination": str(root), "pulled": [f.path for f in pulled],
-                            "skipped": [f.path for f in skipped],
+                            "skipped": [f.path for f in skipped], "removed": removed,
                             "failed": [{"path": f.path, "error": why} for f, why in failed]})
 
 

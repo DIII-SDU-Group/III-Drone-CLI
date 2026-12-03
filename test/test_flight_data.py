@@ -127,6 +127,67 @@ def test_pull_takes_closed_flown_flights_and_says_what_is_pending(monkeypatch, t
     assert copied == [LATE.path]
 
 
+def test_pull_removes_copies_of_flights_the_host_renamed(monkeypatch, tmp_path):
+    renamed_event = json.dumps({"event": "flight_renamed", "previous_id": "2026-10-12_07-37-38Z_2"}) + "\n"
+    current = Flight(
+        path="opti_track/2026-12-03/2026-12-03_14-12-32Z", open=False, size=1000, partial=False,
+        files=(("flight.yaml", 100), ("rosbag/rosbag_0.mcap", 900)),
+        meta={"id": "2026-12-03_14-12-32Z", "started_at": "2026-12-03T14:12:32Z", "ended_at": "2026-12-03T14:14:46Z",
+              "previous": "2026-12-03_14-01-24Z", "flown": True, "takeoffs": 1},
+    )
+    copied = _fake_host(monkeypatch, [current])
+    mirror = tmp_path / "mirror"
+
+    def local(fid, *, previous="2026-12-03_14-01-24Z", bag=900, renamed=True):
+        directory = mirror / "opti_track" / fid[:10] / fid
+        (directory / "rosbag").mkdir(parents=True)
+        (directory / "rosbag" / "rosbag_0.mcap").write_bytes(b"\0" * bag)
+        (directory / "flight.yaml").write_text(f"id: {fid}\nprevious: {previous}\n")
+        (directory / "timeline.jsonl").write_text(renamed_event if renamed else "")
+        return directory
+
+    stale = local("2026-12-03_14-12-16Z")  # pulled under the estimated name
+    other = local("2026-12-04_08-00-00Z", bag=500)  # same stale origin, another flight
+    retired = local("2026-11-30_09-00-00Z", renamed=False)  # the host's retention removed it
+
+    def copy(args, flight, target, on_bytes):
+        copied.append(flight.path)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "flight.yaml").write_text("id: x\n" + "\0" * 94)
+        (target / "timeline.jsonl").write_text(renamed_event)
+        (target / "rosbag").mkdir(exist_ok=True)
+        (target / "rosbag" / "rosbag_0.mcap").write_bytes(b"\0" * 900)
+
+    monkeypatch.setattr(fdc, "copy_flight", copy)
+    result = fdc.pull(_args(tmp_path))
+
+    assert copied == [current.path]
+    assert not stale.exists() and other.exists() and retired.exists()
+    assert result.payload["removed"] == [
+        "removed opti_track/2026-12-03/2026-12-03_14-12-16Z: the host renamed it to 2026-12-03_14-12-32Z"]
+    # Nothing left to pull: a stale copy is still removed.
+    stale = local("2026-12-03_14-12-16Z")
+    fdc.pull(_args(tmp_path))
+    assert not stale.exists()
+
+
+def test_pull_removes_a_px4_log_the_host_renamed(monkeypatch, tmp_path):
+    flight = Flight(path="opti_track/unknown", open=False, size=30, partial=False,
+                    files=(("px4/2026-12-01_15-30-11Z.ulg", 10), ("px4/2026-12-01_14-00-00Z.ulg", 10)), meta={})
+    _fake_host(monkeypatch, [flight])
+    px4 = tmp_path / "mirror" / "opti_track" / "unknown" / "px4"
+    px4.mkdir(parents=True)
+    (px4 / "2026-12-01_15-47-56Z.ulg").write_bytes(b"\0" * 10)  # pulled under PX4's listed name
+    (px4 / "2026-12-01_09-00-00Z.ulg").write_bytes(b"\1" * 10)  # the host's retention removed it
+
+    result = fdc.pull(_args(tmp_path, all=True, repull=True))
+
+    assert sorted(p.name for p in px4.iterdir()) == [
+        "2026-12-01_09-00-00Z.ulg", "2026-12-01_14-00-00Z.ulg", "2026-12-01_15-30-11Z.ulg"]
+    assert result.payload["removed"] == [
+        "removed opti_track/unknown/px4/2026-12-01_15-47-56Z.ulg: the host renamed it to 2026-12-01_14-00-00Z.ulg"]
+
+
 def test_sim_flights_are_already_here(tmp_path):
     result = fdc.pull(_args(tmp_path, runtime_target="sim"))
     assert result.code == "III_FLIGHT_DATA_ALREADY_HERE"
