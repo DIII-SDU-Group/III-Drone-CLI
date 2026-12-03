@@ -45,7 +45,7 @@ LIFECYCLE_TIMEOUT_SECONDS = 240.0
 START_RETRY_SECONDS = 30.0
 _STAGES = {
     "sending": "Sending the reboot to PX4",
-    "rebooting": "PX4 took the reboot; waiting for its link to drop",
+    "rebooting": "Reboot sent; waiting for PX4's link to drop",
     "returning": "PX4's link dropped; waiting for its heartbeat",
     "parameters": "PX4's heartbeat is back; waiting for its parameters",
 }
