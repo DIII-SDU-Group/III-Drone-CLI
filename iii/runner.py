@@ -31,6 +31,30 @@ from .result import (
     internal_error_result,
 )
 
+def _daemon_refusal(exc: BaseException, command: str) -> CommandResult | None:
+    """The system daemon refused the command (e.g. while a PX4 log downloads).
+
+    The daemon's message names why and when to retry; it is a refusal, not
+    an internal error. The client module is only consulted when it is already
+    loaded (the command talked to the daemon).
+    """
+    client = sys.modules.get("iii_drone_runtime.daemon.client")
+    refused = getattr(client, "DaemonCommandRefused", None)
+    if refused is None or not isinstance(exc, refused):
+        return None
+    code = str(getattr(exc, "code", "") or "DAEMON_REFUSED")
+    message = str(exc) or "the system daemon refused the command"
+    return CommandResult(
+        command=command,
+        outcome=Outcome.REJECTED,
+        summary=message,
+        code=f"III_{code}" if not code.startswith("III_") else code,
+        findings=(Finding(code, message),),
+        next_actions=(),
+        terminal_reason="The system daemon refused the command; retry once the reason has cleared.",
+    )
+
+
 SUPPORTED_CONFIGURATIONS = {"host", "container", "remote", "dev"}
 REQUIRED_COMMAND_FAMILIES = {
     "system",
@@ -820,6 +844,20 @@ def invoke(
             stderr_buffer.getvalue(),
         )
     except BaseException as exc:
+        refusal = _daemon_refusal(exc, spec.identity)
+        if refusal is not None:
+            if identifier:
+                store.transition(
+                    identifier, "rejected", exit_code=refusal.exit_code, result_code=refusal.code
+                )
+                refusal = replace(
+                    refusal,
+                    operation_id=identifier,
+                    state="rejected",
+                    target=target,
+                    profile=profile,
+                )
+            return refusal, stderr_buffer.getvalue()
         result = internal_error_result(spec.identity, exc)
         if identifier:
             store.transition(

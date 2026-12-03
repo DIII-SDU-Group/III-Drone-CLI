@@ -210,6 +210,35 @@ def test_noninteractive_nested_prompt_is_structured_and_durable(monkeypatch, tmp
     assert state["attempt"] == 1
 
 
+def test_a_daemon_refusal_is_a_refusal_with_its_message(monkeypatch, tmp_path):
+    from iii import system_client  # noqa: F401  (loads the daemon client)
+    from iii_drone_runtime.daemon.client import DaemonCommandRefused
+
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    monkeypatch.setenv("III_OPERATION_STATE_DIR", str(tmp_path))
+    message = "PX4 log still downloading: 2026-12-02_10-00-41Z.ulg 17% (86 s left); try again once it is staged"
+
+    def refused(_args):
+        raise DaemonCommandRefused(message, code="PX4_LOG_DOWNLOAD_IN_PROGRESS", response={})
+
+    result, _ = invoke(
+        args=argparse.Namespace(func=refused),
+        spec=CommandSpec(("system", "start"), mutating=True),
+        argv=["system", "start"],
+        options=UniversalOptions(
+            output="json", non_interactive=True, confirm=True, operation_id="iii-refused-test"
+        ),
+    )
+    assert result.outcome is Outcome.REJECTED
+    assert result.exit_code == 20
+    assert result.code == "III_PX4_LOG_DOWNLOAD_IN_PROGRESS"
+    assert result.summary == message
+    assert result.findings[0].message == message
+    jsonschema.validate(result.to_dict(), json.loads(SCHEMA.read_text()))
+    state = OperationStore(tmp_path).load_state("iii-refused-test")
+    assert state["state"] == "rejected"
+
+
 def test_every_existing_parser_leaf_is_inventory_covered():
     inventory = inventory_parser(build_parser())
     assert inventory
