@@ -7,7 +7,7 @@ import re
 import shlex
 import subprocess
 
-from . import host_resolution, px4_baseline
+from . import host_resolution, px4_baseline, px4_reboot
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -233,3 +233,4 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     )
     inspect_parser.set_defaults(func=inspect, _iii_mutating=False)
     px4_baseline.initialize(subparsers)
+    px4_reboot.initialize(subparsers)

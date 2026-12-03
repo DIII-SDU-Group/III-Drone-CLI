@@ -224,7 +224,46 @@ def _apply_through_pi(args: argparse.Namespace, payload: dict[str, Any]) -> Comm
             args, Outcome.REJECTED, "III_PX4_BASELINE_REJECTED",
             "The PX4 baseline was not applied.", payload, str(response.get("message")),
         )
+    if payload["result"].get("reboot_needed"):
+        return _written_not_rebooted(args, payload, payload["result"])
     return _applied(args, payload, payload["result"].get("changed") or [])
+
+
+def _written_not_rebooted(
+    args: argparse.Namespace, payload: dict[str, Any], result: dict[str, Any]
+) -> CommandResult:
+    """Written and read back, but the Pi may not reboot the flight controller now."""
+
+    changed = result.get("changed") or []
+    payload["changed"] = changed
+    reason = str(result.get("reboot_refused") or "the flight controller was not rebooted")
+    codes = {str(item.get("code")) for item in result.get("reboot_refusals") or [] if isinstance(item, dict)}
+    reboot = ("iii", "px4", "reboot", "--host", args.host)
+    if "III_RUNNING" in codes:
+        reboot += ("--restart-iii",)
+    return CommandResult(
+        command=COMMAND,
+        outcome=Outcome.WARNING,
+        summary=(
+            f"{len(changed)} PX4 parameters were set to the {args.profile} baseline and read back, "
+            f"but the flight controller was not rebooted: {reason}. Some take effect only after a "
+            f"reboot: run `{' '.join(reboot)}`."
+        ),
+        code="III_PX4_BASELINE_REBOOT_NEEDED",
+        target=args.host,
+        profile=args.profile,
+        findings=(Finding("III_PX4_BASELINE_REBOOT_NEEDED", reason, severity="warning"),),
+        payload_schema=SCHEMA,
+        payload=payload,
+        next_actions=(
+            NextAction(reboot, "Reboot the flight controller so every written parameter takes effect.",
+                       mutating=True),
+            NextAction(
+                ("iii", "px4", "inspect", "--host", args.host, "--profile", args.profile),
+                "Inspect the Pi-side PX4 link.",
+            ),
+        ),
+    )
 
 
 def _applied(

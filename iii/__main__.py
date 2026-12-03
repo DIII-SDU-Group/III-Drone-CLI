@@ -61,6 +61,7 @@ PROGRESS_STREAM_COMMANDS = {
     ("host", "image", "write"),
     ("opti-track", "calibrate"),
     ("flight-data", "pull"),
+    ("px4", "reboot"),
     ("flight-data", "clear"),
     ("viz", "play"),
     ("gc", "start"),

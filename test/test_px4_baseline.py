@@ -210,3 +210,17 @@ def test_cli_profile_lists_mirror_the_contract(workspace):
         cwd=str(Path(px4_baseline.__file__).resolve().parents[1]),
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_a_write_the_pi_may_not_reboot_after_names_iii_px4_reboot(monkeypatch, workspace):
+    changed = PI_READY["mismatches"]
+    refusals = [{"code": "III_RUNNING", "reason": "III's flight stack is running (3: a, b, c)",
+                 "resolve": "stop III first", "overridable": False}]
+    _pi(monkeypatch, PI_READY, apply={"accepted": True, "result": {
+        "changed": changed, "rebooted": False, "matches": True, "reboot_needed": True,
+        "reboot_refused": refusals[0]["reason"], "reboot_refusals": refusals}})
+    result = _run(_args())
+    assert result.outcome is Outcome.WARNING and result.code == "III_PX4_BASELINE_REBOOT_NEEDED"
+    assert "not rebooted: III's flight stack is running" in result.summary
+    assert result.next_actions[0].command == ("iii", "px4", "reboot", "--host", "pi.local", "--restart-iii")
+    assert result.payload["changed"] == changed

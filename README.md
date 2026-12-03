@@ -85,6 +85,20 @@ computer, and refuses unless PX4 reports disarmed and landed. On `real` and
 `opti_track`, `iii system boot` and `iii system start` are refused while the
 flight controller differs from the baseline.
 
+`iii px4 reboot --host <pi>` reboots the flight controller through the Pi's
+PX4 link (the system daemon sends it), for parameters that only take effect
+after a reboot. It is refused (exit 20, with the reason and how to resolve it)
+unless PX4 reports the aircraft disarmed and landed, no mission or custom
+operation is active, no PX4 log downloads, no parameter baseline is being
+written, no lifecycle command runs and III's flight stack is stopped.
+`--force` proceeds only when the vehicle state cannot be read, never when
+the aircraft is armed or in flight. `--restart-iii` stops III, reboots and
+starts III again. The command waits until PX4's heartbeat and parameters are
+back and reports how long that took; `--dry-run` only reports whether it
+would go ahead. When `iii px4 param-baseline` writes parameters through the
+Pi but may not reboot (for example, III is running), it names
+`iii px4 reboot` as the next action.
+
 `iii host clock sync --profile real|opti_track --host <pi> --confirm` runs on
 the ground computer (ground control calls it for an aircraft whose clock is
 unsettled). It refuses unless the runtime API shows the aircraft disarmed and

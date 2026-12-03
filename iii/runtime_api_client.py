@@ -107,6 +107,21 @@ class RuntimeApiClient:
 
         return self._request("POST", "/cli/px4/parameter-baseline/apply", {})
 
+    def px4_reboot_state(self) -> dict[str, Any]:
+        """Every reason the flight controller may not reboot now; nothing is sent."""
+
+        return self._request("GET", "/cli/px4/reboot")
+
+    def px4_reboot(self, *, force: bool = False) -> dict[str, Any]:
+        """Reboot the flight controller through the Pi's PX4 link, unless refused."""
+
+        return self._request("POST", "/cli/px4/reboot", {"force": bool(force)})
+
+    def px4_reboot_status(self) -> dict[str, Any]:
+        """The running or last flight controller reboot (``{"px4_reboot": ...}``)."""
+
+        return self._request("GET", "/cli/px4/reboot/status")
+
     def log_tail(self, source_id: str, *, lines: int = 200) -> dict[str, Any]:
         query = urlencode({"lines": lines})
         return self._request("GET", f"/cli/logs/{quote(source_id)}/tail?{query}")
