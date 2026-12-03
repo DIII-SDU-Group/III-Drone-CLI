@@ -173,6 +173,15 @@ def test_status_shows_the_download_and_the_flight():
     assert "5.0 GB of 40.0 GB" in text and problems == []
 
 
+def test_status_names_where_the_last_log_was_staged():
+    state = {"px4_log": {"state": "idle", "last_staged": {"file": "a.ulg", "flight_id": None}}}
+    _, lines, _ = fdc.render_status(state, NOW)
+    assert "last staged a.ulg into unknown/px4 (no flight)" in "\n".join(lines)
+    state["px4_log"]["last_staged"]["flight_id"] = "2026-12-02_12-00-00Z"
+    _, lines, _ = fdc.render_status(state, NOW)
+    assert "last staged a.ulg into 2026-12-02_12-00-00Z" in "\n".join(lines)
+
+
 def test_the_vehicle_gate_waits_for_the_px4_log(monkeypatch):
     class Client:
         def __init__(self, **kwargs):

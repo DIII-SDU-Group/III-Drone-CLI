@@ -506,7 +506,8 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
     lines.append(f"PX4 logs:    {px4_log_line(px4_log)}")
     if px4_log.get("last_staged"):
         last = px4_log["last_staged"]
-        lines.append(f"             last staged {last.get('file')} into {last.get('flight_id')}")
+        where = last.get("flight_id") or "unknown/px4 (no flight)"
+        lines.append(f"             last staged {last.get('file')} into {where}")
     if px4_log.get("last_error"):
         problems.append(f"PX4 log download: {px4_log['last_error']}")
     auto = state.get("auto_stop") or {}
