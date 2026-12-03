@@ -924,6 +924,12 @@ def download_px4_logs(args: argparse.Namespace, flights: Sequence[Flight], progr
             progress.update(line)
             if found.get("state") in ("done", "failed"):
                 progress.line(f"  PX4 logs: {found.get('detail') or found.get('state')}")
+                if found.get("state") == "failed" and found.get("refused"):
+                    # Stopped before any log because the aircraft armed (or the
+                    # arming lock could not hold) after the daemon accepted it:
+                    # a refusal like the up-front one, so nothing is copied.
+                    return Px4Download("refused", str(found.get("detail") or found.get("error") or "refused"),
+                                       found)
                 return Px4Download(str(found["state"]), str(found.get("error") or found.get("detail") or ""), found)
     except KeyboardInterrupt:
         progress.line("  Interrupted: the PX4 log download goes on on the runtime host ('iii flight-data status').")

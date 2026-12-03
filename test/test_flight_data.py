@@ -407,6 +407,22 @@ def test_a_pull_is_refused_while_the_aircraft_is_armed(monkeypatch, tmp_path):
     assert any("still on PX4" in line["text"] for line in result.payload["report"])
 
 
+def test_a_pull_the_daemon_stops_before_any_log_is_refused(monkeypatch, tmp_path):
+    # Armed just after the daemon accepted the request: it stops before any log.
+    flight = _complete_flight(tmp_path / "host", "2026-12-02_10-00-00Z", px4_state="on_px4")
+    stopped = {"px4_log": {"state": "idle", "request": {
+        "id": "9-1", "state": "failed", "done": 0, "total": 1, "refused": True,
+        "detail": "the aircraft is armed", "error": "stopped: the aircraft is armed; the rest stays on PX4"}}}
+    api = _Api({"ok": True, "result": {"request": {"id": "9-1", "state": "queued"}}}, [stopped])
+    copied = _fake_host(monkeypatch, [flight], api)
+
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+
+    assert result.outcome is Outcome.REJECTED and copied == []
+    assert result.exit_code == 20
+    assert result.summary == "PX4 log download refused: the aircraft is armed. Nothing was pulled."
+
+
 def test_the_report_warns_about_cut_off_missing_and_on_px4(tmp_path):
     flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z", px4_state="missing", cut_off=True)
     lines = fdc.flight_report(flight, tmp_path / flight.path, ["/tf", "/mission/status", "/fmu/out/vehicle_status_v1"])
