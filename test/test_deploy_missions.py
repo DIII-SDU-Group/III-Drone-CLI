@@ -47,8 +47,15 @@ def pi(tmp_path):
 
 
 @pytest.fixture
-def checkout(tmp_path):
-    """A workspace whose Mission sources are the ones the Pi was built from."""
+def checkout(tmp_path, pi):
+    """A workspace whose Mission sources are the ones the Pi was built from.
+
+    The Pi is this environment's installed Mission build, so the live source
+    tree only stands in for its sources while it matches that build. After a
+    Mission source edit without a rebuild (another change in progress, a pull)
+    every test here would fail on build drift instead of what it tests, and
+    pass again after the next build; they are skipped with the reason instead.
+    """
 
     workspace = tmp_path / "checkout"
     shutil.copytree(
@@ -56,6 +63,21 @@ def checkout(tmp_path):
         workspace / deploy_missions.MISSION_SOURCE,
         ignore=shutil.ignore_patterns("__pycache__", ".git", "build", "install"),
     )
+    state = json.loads(
+        (pi / "install/share/iii_drone_mission/mission_catalog/source-state.json").read_text(encoding="utf-8")
+    )
+    source = workspace / deploy_missions.MISSION_SOURCE
+    stale = sorted(
+        logical
+        for logical, expected in state.get("source_files", {}).items()
+        if not (source / logical).is_file() or "sha256:" + deploy_missions._sha256(source / logical) != expected
+    )
+    if stale:
+        pytest.skip(
+            "the installed iii_drone_mission was built from other Mission sources than this checkout "
+            f"({', '.join(stale[:3])}{' ...' if len(stale) > 3 else ''}); rebuild it with "
+            "'colcon build --base-paths src --packages-select iii_drone_mission' to run these tests"
+        )
     return workspace
 
 
