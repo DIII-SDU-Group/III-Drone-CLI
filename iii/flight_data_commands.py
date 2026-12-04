@@ -963,7 +963,7 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
     profiles = sorted({f.profile for f in shown})
     several = len(profiles) > 1
     rows = [["FLIGHT", *(["PROFILE"] if several else []), "LENGTH", "FLOWN", "AIRBORNE", "MISSIONS", "PX4 LOGS",
-             "SIZE", "STATE", "ON THIS COMPUTER" if root is not None else ""]]
+             "SIZE", "STATE", *(["ON THIS COMPUTER", "HOST MAY DELETE"] if root is not None else [""])]]
     missing: list[Flight] = []
     for flight in shown:
         here = local_copy(flight, root) if root is not None else None
@@ -976,7 +976,9 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
             "-" if flight.unknown else ("yes" if flight.flown else ("so far no" if flight.open else "not flown")),
             _duration(float(flight.meta.get("airborne_seconds") or 0)) if flight.flown else "-",
             ", ".join(flight.meta.get("missions") or []) or "-", _px4_cell(flight), _size(flight.size), flight.state,
-            ("yes" if here else ("partly" if (root / flight.path).is_dir() else "-")) if root is not None else "",
+            *([("yes" if here else ("partly" if (root / flight.path).is_dir() else "-")),
+               "-" if flight.open else ("yes (pulled)" if flight.pulled else "no (not pulled)")]
+              if root is not None else [""]),
         ])
     lines = _table(rows) if shown else ["No flights." if not flights else "No flight matches the selection."]
     actions: list[NextAction] = []
@@ -1000,7 +1002,8 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
                                          "flown": f.flown, "size": f.size, "px4_logs": f.px4_logs,
                                          "px4_on_px4": len(f.px4_on_px4),
                                          "started": f.started.isoformat() if f.started else None,
-                                         "missions": f.meta.get("missions") or []} for f in shown]})
+                                         "missions": f.meta.get("missions") or [],
+                                         "pulled": f.pulled} for f in shown]})
 
 
 def info(args: argparse.Namespace) -> CommandResult:

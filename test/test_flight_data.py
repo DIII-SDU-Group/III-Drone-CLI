@@ -230,12 +230,16 @@ def test_info_shows_the_reboot_and_the_listings(monkeypatch, tmp_path):
 
 
 def test_list_marks_not_flown_and_downloading(monkeypatch, tmp_path):
-    _fake_host(monkeypatch, [EARLY, IDLE, LATE, OPEN])
+    from dataclasses import replace
+
+    _fake_host(monkeypatch, [replace(EARLY, pulled=True), IDLE, LATE, OPEN])
     _write(tmp_path / "mirror", EARLY)
     result = fdc.list_flights(_args(tmp_path))
     human = result.render_human()
     rows = {line.split()[0]: line for line in human.splitlines() if line.startswith("2026-")}
-    assert "not flown" in rows[IDLE.id] and rows[EARLY.id].endswith("yes")
+    assert "not flown" in rows[IDLE.id] and rows[EARLY.id].split()[-3:] == ["yes", "yes", "(pulled)"]
+    assert rows[IDLE.id].endswith("no (not pulled)") and rows[OPEN.id].rstrip().endswith("-")
+    assert [f["pulled"] for f in result.payload["flights"]] == [True, False, False, False]
     assert "1 downloading" in rows[LATE.id] and "1 pulled" in rows[EARLY.id] and "so far no" in rows[OPEN.id]
     assert result.summary.startswith("2 flown flights and 2 not flown on pi.example")
 
