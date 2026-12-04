@@ -18,6 +18,19 @@ class _Stream(io.StringIO):
         return False
 
 
+@pytest.fixture(autouse=True)
+def _host_notes_pulls(monkeypatch):
+    """The host notes every complete copy as pulled (no SSH in the tests)."""
+    marks = []
+
+    def mark(args, copies):
+        marks.append([flight.path for flight, _ in copies])
+        return {"marked": [flight.path for flight, _ in copies], "refused": []}
+
+    monkeypatch.setattr(fdc, "mark_pulled_on_host", mark)
+    return marks
+
+
 def _args(tmp_path, *, remote=True, **overrides):
     environment = {"III_GC_INSTALL_ROOT": str(tmp_path / "gc")} if remote else {}
     values = dict(latest=False, name=None, since=None, before=None, repull=False, all=False, flown=False,
@@ -371,6 +384,21 @@ def test_status_warns_about_rotation_and_missing_logs():
     assert summary == "No flight open; 2 PX4 log(s) on PX4 not pulled yet."
 
 
+def test_status_shows_the_storage_warning_and_the_hard_floor():
+    state = {"px4_log": {"state": "idle"}, "recording": {
+        "active": False, "blocked": True, "error": "recording stopped: 1.50 GB free"}, "storage": {
+        "used_bytes": 30_000_000_000, "budget_bytes": 40_000_000_000, "free_bytes": 1_500_000_000,
+        "hard_floor_bytes": 2_000_000_000, "keeps_unpulled": True, "unpulled_kept_count": 3,
+        "unpulled_kept_bytes": 12_000_000_000, "recording_blocked": True, "warning_kind": "floor",
+        "warning": "Recording stopped: 1.50 GB free on the flight data disk, below the hard floor of 2.0 GB"}}
+    summary, lines, problems = fdc.render_status(state, NOW)
+    text = "\n".join(lines)
+    assert "recording stops below" in text and "never deletes a flight not pulled" in text
+    assert "3 unpulled flight(s)" in text
+    assert problems == [state["storage"]["warning"]]
+    assert summary == "No flight open; recording stopped: free space below the hard floor."
+
+
 def test_the_vehicle_gate_waits_for_the_px4_log(monkeypatch):
     class Client:
         def __init__(self, **kwargs):
@@ -420,9 +448,81 @@ def test_the_host_helper_reads_and_deletes_flights(tmp_path):
     assert ["rosbag/a_0.mcap", 10] in listed["opti_track/2026-12-02/2026-12-02_10-00-00Z"]["files"]
     timeline = helper("timeline", str(root), "opti_track/2026-12-02/2026-12-02_10-00-00Z")
     assert timeline["events"] == [{"t": "2026-12-02T10:01:00Z", "event": "armed"}]
+    assert not listed["opti_track/2026-12-02/2026-12-02_10-00-00Z"]["pulled"]
     outcome = helper("delete", str(root), *listed)
     assert outcome["deleted"] == ["opti_track/2026-12-02/2026-12-02_10-00-00Z", "opti_track/unknown"]
     assert outcome["refused"] == [["opti_track/2026-12-02/2026-12-02_11-00-00Z", "it is the open flight"]]
+
+
+def test_a_pull_notes_its_complete_copies_as_pulled_on_the_host(monkeypatch, tmp_path, _host_notes_pulls):
+    copied = _fake_host(monkeypatch, [EARLY, IDLE, LATE, OPEN])
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+    assert copied == [EARLY.path, LATE.path]
+    assert _host_notes_pulls == [[EARLY.path, LATE.path]]
+    assert result.payload["marked_pulled"] == [EARLY.path, LATE.path]
+
+    # Already here: noted again (a flight pulled before the host kept notes).
+    copied.clear()
+    fdc.pull(_args(tmp_path), sleep=lambda s: None)
+    assert copied == [] and _host_notes_pulls[-1] == [EARLY.path, LATE.path]
+
+
+def test_a_refused_pulled_note_is_a_warning(monkeypatch, tmp_path):
+    _fake_host(monkeypatch, [EARLY])
+    monkeypatch.setattr(fdc, "mark_pulled_on_host", lambda args, copies: {
+        "marked": [], "refused": [[EARLY.path, "it changed on the host since the copy here"]]})
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+    finding = next(f for f in result.findings if f.code == "III_FLIGHT_DATA_NOT_MARKED_PULLED")
+    assert "retention keeps it" in finding.message and finding.severity == "warning"
+
+
+def test_the_host_helper_notes_a_pull_only_while_the_flight_matches_the_copy(tmp_path):
+    pytest.importorskip("yaml")
+    root = tmp_path / "flight-data"
+    flight = root / "hil" / "2026-12-02" / "2026-12-02_10-00-00Z"
+    (flight / "rosbag").mkdir(parents=True)
+    (flight / "rosbag" / "a_0.mcap").write_text("x" * 10)
+    (flight / "flight.yaml").write_text("started_at: '2026-12-02T10:00:00Z'\nended_at: '2026-12-02T10:30:00Z'\n")
+    newer = root / "hil" / "2026-12-02" / "2026-12-02_11-00-00Z"  # the open flight
+    newer.mkdir()
+    (newer / "flight.yaml").write_text("started_at: '2026-12-02T11:00:00Z'\n")
+    rel = "hil/2026-12-02/2026-12-02_10-00-00Z"
+    args = _args(tmp_path, remote=False, dest=str(root))
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "rosbag").mkdir()
+    (copy / "rosbag" / "a_0.mcap").write_text("x" * 5)  # not what the host has
+    (copy / "flight.yaml").write_text((flight / "flight.yaml").read_text())
+    listed = fdc.Flight(path=rel, open=False, files=(), size=0, partial=False)
+
+    reply = _real_mark(args, [(listed, copy)])
+    assert reply == {"marked": [], "refused": [[rel, "it changed on the host since the copy here"]]}
+    assert not (flight / ".pulled.json").exists()
+
+    (copy / "rosbag" / "a_0.mcap").write_text("x" * 10)
+    reply = _real_mark(args, [(listed, copy), (fdc.Flight(path="hil/2026-12-02/2026-12-02_11-00-00Z", open=True,
+                                                          files=(), size=0, partial=False), copy)])
+    assert reply["marked"] == [rel]
+    assert reply["refused"] == [["hil/2026-12-02/2026-12-02_11-00-00Z", "it is the open flight"]]
+    marker = json.loads((flight / ".pulled.json").read_text())
+    assert marker["files"] == [["flight.yaml", (flight / "flight.yaml").stat().st_size], ["rosbag/a_0.mcap", 10]]
+    listed_now = {f.path: f for f in fdc.read_flights(args)[0]}
+    assert listed_now[rel].pulled and ".pulled.json" not in dict(listed_now[rel].files)
+
+    # The daemon's retention reads the same note.
+    retention = pytest.importorskip("iii_drone_supervision.flight_data.retention")
+    assert retention.is_pulled(flight)
+    (flight / "px4").mkdir()
+    (flight / "px4" / "late.ulg").write_text("x")
+    assert not retention.is_pulled(flight)
+    assert not {f.path: f for f in fdc.read_flights(args)[0]}[rel].pulled
+
+
+_REAL_MARK = fdc.mark_pulled_on_host
+
+
+def _real_mark(args, copies):
+    return _REAL_MARK(args, copies)
 
 
 def _bag(directory, *, start_s, duration_s, topics):

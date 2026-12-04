@@ -26,6 +26,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -42,17 +43,23 @@ from .flight_data import Progress, _bar, _duration, _mb
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 
+# The host's record that a flight was pulled (iii_drone_supervision retention).
+PULLED_MARKER = ".pulled.json"
+
 # argv: list <root> prints the flights as one JSON document;
 # timeline <root> <path> prints one flight's record and timeline;
-# delete <root> <path>... deletes closed flights.
+# delete <root> <path>... deletes closed flights;
+# mark_pulled <root> <path>=<fingerprint>... writes .pulled.json into each
+# flight whose files still have that fingerprint (the copy here matches).
 HOST_HELPER = r'''
-import json, os, re, shutil, sys, time
+import hashlib, json, os, re, shutil, sys, time
 mode, root = sys.argv[1], os.path.realpath(sys.argv[2])
 try:
     import yaml
 except ImportError:
     yaml = None
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MARKER = ".pulled.json"
 
 
 def load(path):
@@ -81,6 +88,8 @@ def walk(path):
     for directory, _, names in os.walk(path):
         for name in sorted(names):
             full = os.path.join(directory, name)
+            if name in (MARKER, MARKER + ".tmp"):
+                continue
             try:
                 size = os.stat(full).st_size
             except OSError:
@@ -116,11 +125,24 @@ def flights():
     return found
 
 
+def pulled_files(path):
+    try:
+        with open(os.path.join(path, MARKER)) as stream:
+            return sorted([str(name), int(size)] for name, size in json.load(stream)["files"])
+    except Exception:
+        return None
+
+
 def describe(rel, is_open):
     path = os.path.join(root, rel)
     files, partial = walk(path)
     return {"path": rel, "open": is_open, "meta": plain(load(os.path.join(path, "flight.yaml"))),
-            "files": files, "size": sum(size for _, size in files), "partial": partial}
+            "files": files, "size": sum(size for _, size in files), "partial": partial,
+            "pulled": pulled_files(path) == files}
+
+
+def fingerprint(files):
+    return hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
 
 
 if mode == "list":
@@ -162,6 +184,33 @@ elif mode == "delete":
             os.rmdir(day)
     print(json.dumps({"deleted": deleted, "refused": refused, "freed": freed,
                       "free": shutil.disk_usage(root).free if os.path.isdir(root) else 0}))
+elif mode == "mark_pulled":
+    known = dict(flights())
+    marked, refused = [], []
+    for item in sys.argv[3:]:
+        rel, _, wanted = item.rpartition("=")
+        path = os.path.realpath(os.path.join(root, rel))
+        if rel not in known or not path.startswith(root + os.sep):
+            refused.append([rel, "no such flight"])
+            continue
+        if known[rel]:
+            refused.append([rel, "it is the open flight"])
+            continue
+        files, partial = walk(path)
+        if partial:
+            refused.append([rel, "a PX4 log is still downloading into it"])
+            continue
+        if fingerprint(files) != wanted:
+            refused.append([rel, "it changed on the host since the copy here"])
+            continue
+        temporary = os.path.join(path, MARKER + ".tmp")
+        with open(temporary, "w") as stream:
+            json.dump({"pulled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "files": files}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, os.path.join(path, MARKER))
+        marked.append(rel)
+    print(json.dumps({"marked": marked, "refused": refused}))
 '''
 
 
@@ -173,6 +222,9 @@ class Flight:
     size: int
     partial: bool
     meta: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
+    # The host's .pulled.json lists the flight's files as they are now: its
+    # retention may delete it (aircraft profiles never delete unpulled flights).
+    pulled: bool = field(default=False, compare=False, hash=False)
 
     @staticmethod
     def from_json(value: dict[str, Any]) -> "Flight":
@@ -180,6 +232,7 @@ class Flight:
             path=str(value["path"]), open=bool(value.get("open")),
             files=tuple((str(n), int(s)) for n, s in value.get("files", [])), size=int(value.get("size", 0)),
             partial=bool(value.get("partial")), meta=dict(value.get("meta") or {}),
+            pulled=bool(value.get("pulled")),
         )
 
     @property
@@ -326,6 +379,25 @@ def delete_on_host(args: argparse.Namespace, paths: Sequence[str]) -> dict[str, 
     return _run_helper(args, ["delete", _root(args), *paths], "deleting flights")
 
 
+def files_fingerprint(files: Sequence[tuple[str, int]]) -> str:
+    """The host helper's fingerprint of a flight's files (sorted [name, size] pairs)."""
+    listed = sorted([str(name), int(size)] for name, size in files)
+    return hashlib.sha256(json.dumps(listed, separators=(",", ":")).encode()).hexdigest()
+
+
+def mark_pulled_on_host(args: argparse.Namespace, copies: Sequence[tuple[Flight, Path]]) -> dict[str, Any]:
+    """Tell the host these flights are pulled: each copy here is fingerprinted and
+    the host writes ``.pulled.json`` only where its files still match."""
+    items = []
+    for flight, here in copies:
+        files = [(str(p.relative_to(here)), p.stat().st_size) for p in here.rglob("*")
+                 if p.is_file() and not p.name.endswith((".part", ".part.cancelled")) and p.name != PULLED_MARKER]
+        items.append(f"{flight.path}={files_fingerprint(files)}")
+    if not items:
+        return {"marked": [], "refused": []}
+    return _run_helper(args, ["mark_pulled", _root(args), *items], "marking the flights pulled")
+
+
 def _renamed_from(flight_dir: Path) -> set[str]:
     """The earlier ids of a flight: its timeline's ``flight_renamed`` events."""
     try:
@@ -436,7 +508,7 @@ def local_copy(flight: Flight, root: Path | None) -> Path | None:
     if path is None or not path.is_dir():
         return None
     local = {str(p.relative_to(path)): p.stat().st_size for p in path.rglob("*")
-             if p.is_file() and not p.name.endswith((".part", ".part.cancelled"))}
+             if p.is_file() and not p.name.endswith((".part", ".part.cancelled")) and p.name != PULLED_MARKER}
     return path if local == dict(flight.files) else None
 
 
@@ -806,7 +878,7 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
     recording = state.get("recording") or {}
     lines.append("Recording:   " + (f"active, {_size(int(recording.get('size_bytes') or 0))}, "
                                     f"{recording.get('topic_count') or 0} topics" if recording.get("active") else "off"))
-    if recording.get("error"):
+    if recording.get("error") and not recording.get("blocked"):  # the storage warning says why
         problems.append(f"recording: {recording['error']}")
     link = state.get("px4_link") or {}
     lines.append("PX4 link:    " + ("connected" if link.get("connected") else f"not connected {link.get('error') or ''}".rstrip()))
@@ -841,8 +913,20 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
     storage = state.get("storage") or {}
     if storage:
         lines.append(f"Storage:     {_size(int(storage.get('used_bytes') or 0))} of "
-                     f"{_size(int(storage.get('budget_bytes') or 0))}; {_size(int(storage.get('free_bytes') or 0))} free")
+                     f"{_size(int(storage.get('budget_bytes') or 0))}; {_size(int(storage.get('free_bytes') or 0))} free"
+                     + (f"; recording stops below {_size(int(storage['hard_floor_bytes']))} free"
+                        if storage.get("hard_floor_bytes") else ""))
+        if storage.get("keeps_unpulled") is not None:
+            lines.append("Retention:   " + ("never deletes a flight not pulled" if storage.get("keeps_unpulled")
+                                            else "size budget only (nothing to pull here)")
+                         + (f"; {storage.get('unpulled_kept_count')} unpulled flight(s) "
+                            f"({_size(int(storage.get('unpulled_kept_bytes') or 0))}) kept over the limits"
+                            if storage.get("unpulled_kept_count") else ""))
+        if storage.get("warning"):
+            problems.append(str(storage["warning"]))
     summary = (f"Flight {flight.get('id')} open" if flight else "No flight open")
+    if storage.get("recording_blocked"):
+        summary += "; recording stopped: free space below the hard floor"
     if px4_log.get("blocking"):
         summary += "; a PX4 log is downloading (arming refused)"
     elif pending:
@@ -1349,7 +1433,24 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
         return _result(Outcome.INTERRUPTED, "III_FLIGHT_DATA_PULL_INTERRUPTED", "The pull was interrupted.",
                        action="pull", args=args, next_actions=(NextAction(("iii", "flight-data", "pull"), "Pull the rest."),))
     findings += [Finding("III_FLIGHT_DATA_PULL_FAILED", f"{f.path}: {why}") for f, why in failed]
+    marked: list[str] = []
     if remote:
+        # The host's retention deletes only flights it knows were pulled.
+        failed_now = {f.path for f, _ in failed}
+        copies = [(f, here) for f in chosen if f.path not in failed_now
+                  for here in [local_copy(f, root)] if here is not None]
+        try:
+            reply = mark_pulled_on_host(args, copies)
+        except HostError as exc:
+            reply = {"marked": [], "refused": [[f.path, str(exc)] for f, _ in copies]}
+        marked = [str(path) for path in reply.get("marked") or []]
+        refused_marks = [(str(path), str(why)) for path, why in reply.get("refused") or []]
+        if marked:
+            progress.line(f"  {flight_data.host(args)} notes {_plural(len(marked), 'flight')} as pulled: its "
+                          "retention may delete them when storage is short.")
+        findings += [Finding("III_FLIGHT_DATA_NOT_MARKED_PULLED",
+                             f"{path}: not noted as pulled on {flight_data.host(args)} ({why}); its retention keeps "
+                             "it until a pull matches it", severity="warning") for path, why in refused_marks]
         removed = drop_stale_copies(flights, root)
         for line in removed:
             progress.line(f"  {line}")
@@ -1403,7 +1504,7 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
     return _result(outcome, code, summary, action="pull", args=args, findings=findings, display=display,
                    next_actions=actions,
                    terminal="The flights are on this computer; the host keeps its copies.",
-                   payload={"destination": str(root), "pulled": [f.path for f in pulled],
+                   payload={"destination": str(root), "pulled": [f.path for f in pulled], "marked_pulled": marked,
                             "skipped": [f.path for f in skipped], "removed": removed,
                             "failed": [{"path": f.path, "error": why} for f, why in failed],
                             "px4_download": {"outcome": download.outcome, "detail": download.detail,
