@@ -37,3 +37,10 @@ def _host_names_resolve(monkeypatch, tmp_path):
     monkeypatch.setattr(host_resolution, "_sleep", lambda seconds: None)
     yield
     host_resolution.reset()
+
+
+@pytest.fixture(autouse=True)
+def _private_ground_control_pin(monkeypatch, tmp_path):
+    """Never read or update the real ~/.config/iii-ground-control.env."""
+
+    monkeypatch.setenv("III_GC_ENV_FILE", str(tmp_path / "no-ground-control.env"))

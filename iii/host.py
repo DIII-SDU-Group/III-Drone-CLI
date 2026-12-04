@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import host_resolution, vehicle_gate
+from . import gc, gc_pin, host_resolution, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -41,6 +41,10 @@ WIFI_SLOT_PROFILES = ("real", "opti_track")
 WIFI_SLOT_DIRECTORY = "/etc/iii/wifi"
 WIFI_ACTIVE_FILE = "/etc/netplan/85-iii-wifi.yaml"
 ROS_DOMAIN_INVALID = "III_DEVELOPER_HOST_ROS_DOMAIN_INVALID"
+# The Runtime API identity provisioning writes (III_RUNTIME_API_ID and
+# III_RUNTIME_API_SYSTEM_ID); the GUI pins it in ~/.config/iii-ground-control.env.
+RUNTIME_ENV_TEMPLATE = "deployment/ansible/roles/runtime_control_plane/templates/runtime.env.j2"
+GC_PIN_RESTART_FAILED = "III_GC_PIN_RESTART_FAILED"
 
 
 class WifiInputError(ValueError):
@@ -607,6 +611,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
     if switch is not None:
         success = f"{success} {switch}"
         notes = (Finding("III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED", switch, severity="info"),)
+    if result["returncode"] in {0, None}:
+        notes += _follow_gc_pin(args, root, dry_run=dry_run, stream=stream)
     return _direct_result(
         command="iii host provision",
         target=target,
@@ -615,6 +621,85 @@ def provision(args: argparse.Namespace) -> CommandResult:
         notes=notes,
         failure="Developer host provisioning stopped; inspect the plain Ansible output.",
         dry_run=dry_run,
+    )
+
+
+def _provisioned_identity(root: Path) -> tuple[str, str] | None:
+    """The runtime and system id provisioning gives the Pi, from the checkout's template."""
+
+    values: dict[str, str] = {}
+    try:
+        lines = (root / RUNTIME_ENV_TEMPLATE).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip() in {"III_RUNTIME_API_ID", "III_RUNTIME_API_SYSTEM_ID"}:
+            values[key.strip()] = value.strip()
+    runtime_id = values.get("III_RUNTIME_API_ID")
+    system_id = values.get("III_RUNTIME_API_SYSTEM_ID")
+    if not runtime_id or not system_id or "{" in runtime_id + system_id:
+        return None
+    return runtime_id, system_id
+
+
+def _follow_gc_pin(
+    args: argparse.Namespace, root: Path, *, dry_run: bool, stream: TextIO | None
+) -> tuple[Finding, ...]:
+    """Move this computer's GUI profile pin to the provisioned profile.
+
+    Only when ~/.config/iii-ground-control.env pins this same aircraft (runtime
+    and system id) to another aircraft profile; the ids and every other line
+    are kept, a missing file is never created. A running GUI is restarted so
+    that it rereads the pin.
+    """
+
+    environment = getattr(args, "_iii_environment", os.environ)
+    path = gc_pin.pin_file(environment)
+    if not path.is_file():
+        return ()
+    identity = _provisioned_identity(root)
+    if identity is None:
+        return ()
+    try:
+        update = gc_pin.update_profile(
+            path, profile=args.profile, runtime_id=identity[0], system_id=identity[1], dry_run=dry_run
+        )
+    except (OSError, UnicodeError) as exc:
+        return (
+            Finding(
+                gc_pin.PIN_UPDATED,
+                f"The ground-control GUI pin in {path} could not be updated to profile "
+                f"{args.profile!r} ({exc}); set {gc_pin.PROFILE_KEY}={args.profile} there and run "
+                "'iii gc restart'.",
+                severity="warning",
+            ),
+        )
+    if not update.changed:
+        return ()
+    change = f"{gc_pin.PROFILE_KEY} from {update.previous!r} to {args.profile!r} in {path}"
+    if dry_run:
+        return (
+            Finding(
+                gc_pin.PIN_UPDATED,
+                f"Would update the ground-control GUI pin: {change} (same runtime and system id).",
+                severity="info",
+            ),
+        )
+    note = f"Updated the ground-control GUI pin for this aircraft: {change}; its runtime and system id are unchanged."
+    status, detail = gc.restart_if_running(environment, stream)
+    if status == "restarted":
+        return (Finding(gc_pin.PIN_UPDATED, f"{note} The running GUI was restarted to apply it.", severity="info"),)
+    if status == "not_running":
+        return (Finding(gc_pin.PIN_UPDATED, f"{note} The GUI is not running; 'iii gc start' uses it.", severity="info"),)
+    return (
+        Finding(gc_pin.PIN_UPDATED, note, severity="info"),
+        Finding(
+            GC_PIN_RESTART_FAILED,
+            f"The running GUI still expects profile {update.previous!r} and could not be restarted "
+            f"({detail}); run 'iii gc restart'.",
+            severity="warning",
+        ),
     )
 
 

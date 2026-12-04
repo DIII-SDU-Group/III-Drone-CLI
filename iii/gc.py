@@ -3,7 +3,10 @@
 ``iii gc start|stop|restart|status|logs`` runs the launcher that
 ``scripts/install_gc.py`` installs. The launcher owns the Compose project, its
 identity checks (``~/.config/iii-ground-control.env``) and its logs; this
-command only runs it and reports the result and the GUI address.
+command runs it and reports the result and the GUI address. ``start``,
+``restart`` and ``status`` also compare the GUI's aircraft pin with the
+aircraft's live identity (:mod:`iii.gc_pin`) and say how to fix a mismatch,
+which the GUI would otherwise only report when the aircraft is selected.
 """
 
 from __future__ import annotations
@@ -13,7 +16,10 @@ import os
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
+from urllib.error import URLError
+from urllib.request import urlopen
 
+from . import gc_pin
 from .qgc import _install_root
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -34,6 +40,48 @@ def launcher_path(environment: Mapping[str, str]) -> Path:
 
 def gui_url(environment: Mapping[str, str]) -> str:
     return f"http://127.0.0.1:{environment.get('III_GC_FRONTEND_PORT', '5173')}"
+
+
+# Actions that compare the GUI's aircraft pin with the live aircraft.
+PIN_CHECK_ACTIONS = frozenset({"start", "restart", "status"})
+
+
+def gui_running(environment: Mapping[str, str]) -> bool:
+    """Whether this computer's GC proxy answers its health check."""
+
+    port = environment.get("III_GC_PROXY_PORT")
+    if not port:
+        path = gc_pin.pin_file(environment)
+        try:
+            port = gc_pin.read_pin(path).get("III_GC_PROXY_PORT") if path.is_file() else None
+        except (OSError, UnicodeError):
+            port = None
+    try:
+        with urlopen(f"http://127.0.0.1:{port or '8780'}/health", timeout=2.0) as response:
+            return response.status == 200
+    except (URLError, OSError, ValueError):
+        return False
+
+
+def restart_if_running(environment: Mapping[str, str], stream: Any) -> tuple[str, str]:
+    """Restart a running GUI through the installed launcher so it rereads its pin.
+
+    Returns ``(status, detail)``: ``not_running``, ``not_installed`` (running,
+    but not from this computer's install), ``restarted`` or ``failed``.
+    """
+
+    if not gui_running(environment):
+        return "not_running", ""
+    launcher = launcher_path(environment)
+    if not launcher.is_file():
+        return "not_installed", f"no launcher at {launcher}"
+    try:
+        returncode, output = _run(["bash", str(launcher), "restart"], environment, stream)
+    except OSError as exc:
+        return "failed", str(exc)
+    if returncode != 0:
+        return "failed", _tail(output) or f"launcher exit status {returncode}"
+    return "restarted", ""
 
 
 def _run(
@@ -125,6 +173,10 @@ def lifecycle(args: argparse.Namespace) -> CommandResult:
             (Finding("III_GC_LAUNCHER_FAILED", str(exc), field="launcher"),),
         )
     payload["exit_code"] = returncode
+    # A pin that differs from the live aircraft is reported here, not only
+    # later in the browser when the aircraft is selected.
+    pin_findings = gc_pin.check_live_identity(environment) if action in PIN_CHECK_ACTIONS else ()
+    mismatch = any(finding.severity == "warning" for finding in pin_findings)
     if returncode != 0:
         return _result(
             action,
@@ -132,16 +184,18 @@ def lifecycle(args: argparse.Namespace) -> CommandResult:
             "III_GC_LAUNCHER_FAILED",
             f"Ground-control {action} failed (launcher exit status {returncode}).",
             {**payload, "display": "" if stream is not None else output},
-            (Finding("III_GC_LAUNCHER_FAILED", _tail(output) or f"exit status {returncode}"),),
+            (Finding("III_GC_LAUNCHER_FAILED", _tail(output) or f"exit status {returncode}"), *pin_findings),
             (NextAction(("iii", "gc", "logs"), "Show the ground-control container logs."),),
         )
     if action in {"start", "restart"}:
         return _result(
             action,
-            Outcome.SUCCESS,
+            Outcome.WARNING if mismatch else Outcome.SUCCESS,
             "III_GC_STARTED",
-            f"Ground control is ready: {url}",
+            f"Ground control is ready: {url}"
+            + (", but it will refuse the aircraft until its pin is fixed (see below)." if mismatch else ""),
             payload,
+            pin_findings,
             next_actions=(
                 NextAction(("iii", "gc", "stop"), "Stop the ground-control GUI.", mutating=True),
             ),
@@ -151,7 +205,14 @@ def lifecycle(args: argparse.Namespace) -> CommandResult:
     summary = (
         f"Ground-control containers (GUI at {url}):" if action == "status" else "Ground-control logs:"
     )
-    return _result(action, Outcome.SUCCESS, f"III_GC_{action.upper()}", summary, {**payload, "display": output})
+    return _result(
+        action,
+        Outcome.WARNING if mismatch else Outcome.SUCCESS,
+        f"III_GC_{action.upper()}",
+        summary,
+        {**payload, "display": output},
+        pin_findings,
+    )
 
 
 def initialize(parser: argparse.ArgumentParser) -> None:
