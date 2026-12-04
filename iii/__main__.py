@@ -116,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mission.initialize(parser_mission)
 
+    parser_overview = subparsers.add_parser(
+        "overview", help="Show or clear the stored powerline and pylon overviews"
+    )
+    import_module("iii.overview").initialize(parser_overview)
+
     host = import_module("iii.host")
     parser_host = subparsers.add_parser(
         "host", help="Commands for provisioning and maintaining III hosts"

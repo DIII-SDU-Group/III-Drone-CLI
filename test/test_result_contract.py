@@ -258,6 +258,7 @@ def test_every_existing_parser_leaf_is_inventory_covered():
         "gc",
         "viz",
         "payload",
+        "overview",
     }
     # Future providers must select from this declared universal contract surface.
     assert {

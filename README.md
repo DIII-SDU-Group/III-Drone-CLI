@@ -131,6 +131,15 @@ would go ahead. When `iii px4 param-baseline` writes parameters through the
 Pi but may not reboot (for example, III is running), it names
 `iii px4 reboot` as the next action.
 
+`iii overview status` shows the stored powerline overview and pylon endpoints
+of the runtime host's profile: whether each is usable now, its capture record
+(UTC capture time and age, profile, RTK fix with eph/epv, flight) and why it is
+not usable. It warns about a capture older than 12 h, which may come from an
+earlier RTK base session. `iii overview clear powerline|pylons|all` removes them
+(memory, file and backup). Both are routed to the runtime host like
+`iii mission`. The workspace's `docs/field-inspection-operations.md` (Stored
+overviews) has the capture procedure.
+
 `iii payload gripper close|open [--bench]` commands the magnetic charger
 gripper through the charger/gripper node on the runtime host (routed there
 like `iii system`). `close` arms it (always accepted); `open` goes through the

@@ -87,6 +87,11 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/cable-hold")
 
+    def overviews(self) -> dict[str, Any]:
+        """The stored powerline and pylon overviews (capture records, validity, reasons)."""
+
+        return self._request("GET", "/cli/overviews")
+
     def flight_data_status(self) -> dict[str, Any]:
         """Return the system daemon's flight data state (open flight, PX4 log download, ...)."""
 
