@@ -627,3 +627,30 @@ def test_flight_state_check_names_every_problem():
     assert "held open (mission)" in check.detail
     assert "mission active" in check.detail
     assert "PX4 armed" in check.detail
+
+
+@pytest.mark.parametrize("command, expected", [("open", 0), ("close", 1)])
+def test_the_cli_never_sends_the_guis_operator_override(command, expected):
+    """iii payload gripper open|close meet the node's gate: the request leaves
+    GripperCommand.operator_override false (the GUI's alone)."""
+    from types import SimpleNamespace
+
+    sent = []
+
+    class Request:
+        GRIPPER_COMMAND_OPEN, GRIPPER_COMMAND_CLOSE = 0, 1
+
+        def __init__(self):
+            self.gripper_command = None
+            self.operator_override = False
+
+    service = SimpleNamespace(Request=Request)
+    client = payload.RosPayloadClient.__new__(payload.RosPayloadClient)
+    client._interfaces = lambda: SimpleNamespace(GripperCommand=service)
+    client._call = lambda kind, name, request, timeout: (
+        sent.append((name, request)) or SimpleNamespace(gripper_command_response=4, message="OPEN refused: x"))
+    answer = client.gripper_command(command)
+    assert answer.code == 4 and answer.message == "OPEN refused: x"
+    [(name, request)] = sent
+    assert name == "/payload/charger_gripper/gripper_command"
+    assert request.gripper_command == expected and request.operator_override is False

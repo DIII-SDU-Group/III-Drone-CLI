@@ -314,6 +314,27 @@ def test_daemon_restart_wraps_systemctl(monkeypatch):
     assert calls == [expected_command]
 
 
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_daemon_and_api_stop_and_restart_never_wait_for_the_cable(monkeypatch, action):
+    # Restarting onboard software is allowed while the aircraft hangs on the
+    # cable (the charger/gripper node adopts the board's state on start-up):
+    # nothing is read before systemctl runs.
+    import importlib.util
+
+    assert importlib.util.find_spec("iii.cable_hold_check") is None
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    monkeypatch.setenv("III_SYSTEMD_DAEMON_SERVICE", "test-daemon.service")
+    system = importlib.import_module("iii.system")
+    assert not hasattr(system, "_refuse_on_the_cable")
+    assert not hasattr(importlib.import_module("iii.api"), "_cable_hold_refusal")
+    calls = []
+    monkeypatch.setattr(system.subprocess, "run", lambda cmd, **_: calls.append(cmd) or SimpleNamespace(returncode=0))
+    with pytest.raises(SystemExit) as exc_info:
+        system.daemon(SimpleNamespace(daemon_action=action))
+    assert exc_info.value.code == 0
+    assert [command[-2:] for command in calls] == [[action, "test-daemon.service"]]
+
+
 def test_daemon_logs_wraps_journalctl(monkeypatch):
     monkeypatch.setenv("CLI_CONFIGURATION", "dev")
     monkeypatch.setenv("III_SYSTEMD_DAEMON_SERVICE", "test-daemon.service")

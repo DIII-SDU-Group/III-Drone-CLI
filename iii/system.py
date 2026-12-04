@@ -825,28 +825,6 @@ def service(args):
     exit(0 if result.get("success", False) else 1)
 
 
-def _refuse_on_the_cable(action: str) -> None:
-    """Raise the daemon's refusal while the aircraft may hang on the cable."""
-    from .cable_hold_check import check
-
-    verdict = check(action)
-    if verdict.allowed:
-        return
-    try:
-        from .system_client import _runtime_client
-
-        refused = _runtime_client.DaemonCommandRefused
-    except Exception:  # no daemon client here: refuse plainly
-        print(verdict.message)
-        exit(1)
-    # The runner reports it as a rejection with this code.
-    raise refused(
-        str(verdict.message), code=str(verdict.code),
-        response={"ok": False, "code": verdict.code, "error": verdict.message,
-                  "cable_hold": dict(verdict.cable_hold or {})},
-    )
-
-
 def daemon(args):
     service_name = _systemd_service_name()
 
@@ -864,10 +842,6 @@ def daemon(args):
         )
         exit(1)
 
-    if args.daemon_action in {"stop", "restart"}:
-        # The daemon's own command gate does not see its unit stopping: read
-        # the cable hold first (iii.cable_hold_check).
-        _refuse_on_the_cable(f"{args.daemon_action} the system daemon")
     if args.daemon_action in {"start", "stop", "restart", "status"}:
         result = subprocess.run(
             _systemctl_command(args.daemon_action, service_name),
