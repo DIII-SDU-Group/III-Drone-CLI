@@ -103,9 +103,12 @@ activates it again. For `hil` it is optional, and `--remove-wifi` removes it.
 
 `iii host provision` and `iii deploy dev` both end by restarting the system
 daemon and the Runtime API. They are refused unless the aircraft is provably
-disarmed and landed (a Pi on `hil` or without a profile passes); `--force`
-proceeds when that state cannot be read, never when the aircraft is reported
-armed or in flight.
+disarmed and landed (a Pi on `hil` or without a profile passes), and refused
+on every profile while the cable hold holds: the gripper reports CLOSED, Core
+reports the aircraft on the cable, or a cable mission mode runs (nothing
+overrides it; `docs/charger-gripper-safety.md`). `--force` proceeds when the
+vehicle state cannot be read and the gripper is known OPEN, never when the
+aircraft is reported armed or in flight, and never past the cable hold.
 
 `iii px4 param-baseline --profile hil|real|opti_track --host <pi>` brings the
 flight controller to the profile's PX4 baseline (the standalone parameter
@@ -124,7 +127,9 @@ unless PX4 reports the aircraft disarmed and landed, no mission or custom
 operation is active, no PX4 log downloads, no parameter baseline is being
 written, no lifecycle command runs and III's flight stack is stopped.
 `--force` proceeds only when the vehicle state cannot be read, never when
-the aircraft is armed or in flight. `--restart-iii` stops III, reboots and
+the aircraft is armed or in flight, and never while the cable hold holds (the
+gripper reports CLOSED, Core reports the aircraft on the cable, or a cable
+mission mode runs). `--restart-iii` stops III, reboots and
 starts III again. The command waits until PX4's heartbeat and parameters are
 back and reports how long that took; `--dry-run` only reports whether it
 would go ahead. When `iii px4 param-baseline` writes parameters through the
