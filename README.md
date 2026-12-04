@@ -131,6 +131,23 @@ would go ahead. When `iii px4 param-baseline` writes parameters through the
 Pi but may not reboot (for example, III is running), it names
 `iii px4 reboot` as the next action.
 
+`iii payload gripper close|open [--bench]` commands the magnetic charger
+gripper through the charger/gripper node on the runtime host (routed there
+like `iii system`). `close` arms it (always accepted); `open` goes through the
+node's gate, which refuses it unless the board already reports OPEN or PX4
+reports the aircraft armed and airborne with upward thrust, and prints the
+node's reason. `open --bench` is the bench override for an aircraft disarmed
+on a stand on the ground (props off, a test conductor latched, a person
+holding it): it needs an operator at a terminal (refused with `--json`,
+`--non-interactive`, `--confirm`, a non-terminal stdin or `III_AGENT_TOOL`;
+routed with `ssh -tt`), checks PX4 disarmed and landed, Core on the ground, no
+mission or cable mission mode, the open flight and the flight-data timelines
+(no cable landing since the last disarm with the gripper open), prints a
+`BENCH OVERRIDE` warning, asks for the service's confirmation sentence typed
+exactly, checks again and calls `/payload/charger_gripper/bench_open` once.
+The workspace's `docs/ground-control-and-operator-tools.md` has the procedure
+and `docs/charger-gripper-safety.md` the rules.
+
 `iii host clock sync --profile real|opti_track --host <pi> --confirm` runs on
 the ground computer (ground control calls it for an aircraft whose clock is
 unsettled). It refuses unless the runtime API shows the aircraft disarmed and

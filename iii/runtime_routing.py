@@ -20,7 +20,8 @@ from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outco
 TARGETS = ("sim", "hil", "real", "opti_track")
 TARGET_PROFILES = {target: target for target in TARGETS}
 ALLOWED_TARGETS = {"dev": {"sim", "hil"}, "deploy": {"real", "opti_track"}}
-RUNTIME_PATHS = {"system", "mission", "api", "flight-data", "viz"}
+# payload: the gripper commands run on the runtime host, beside its ROS graph.
+RUNTIME_PATHS = {"system", "mission", "api", "flight-data", "viz", "payload"}
 CONFIG_RUNTIME_PATHS = {("config", "sim"), ("config", "sync")}
 CLI_TREE_RELATIVE = "tools/III-Drone-CLI"
 REMOTE_WORKSPACE = "/home/iii/ws"

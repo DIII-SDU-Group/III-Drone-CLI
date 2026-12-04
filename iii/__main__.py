@@ -39,6 +39,10 @@ def live_output_command(path: tuple[str, ...], args: argparse.Namespace) -> bool
         return bool(getattr(args, "watch", False))
     if path in {("system", "daemon", "logs"), ("api", "logs")}:
         return bool(getattr(args, "follow", False))
+    if path == ("payload", "gripper", "open"):
+        # The bench override's warning and typed confirmation, at a terminal
+        # (routed: ssh -tt to the runtime host).
+        return bool(getattr(args, "bench", False))
     return False
 
 
@@ -152,6 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     px4.initialize(parser_px4)
 
+    parser_payload = subparsers.add_parser(
+        "payload", help="Close or open the charger gripper on the runtime host (open --bench: bench override)"
+    )
+    import_module("iii.payload").initialize(parser_payload)
+
     runtime_routing.add_target_arguments(parser)
     inventory_parser(parser)
     return parser
@@ -257,7 +266,7 @@ def main(
             result = parser_result(
                 argv=parser_argv,
                 help_text=selected_parser.format_help(),
-                error="--host selects a runtime only for system, api, config, flight-data and viz commands.",
+                error="--host selects a runtime only for system, api, config, flight-data, viz and payload commands.",
                 path=path,
             )
             return render(result, output=options.output, stdout=out, stderr=err)
@@ -279,6 +288,15 @@ def main(
             path=path,
         )
         return render(result, output=options.output, stdout=out, stderr=err)
+
+    if path[:1] == ("payload",):
+        # The gripper bench override needs an operator at a terminal, here
+        # and on the runtime host it is routed to.
+        payload = import_module("iii.payload")
+        refusal = payload.preflight_refusal(path, args, options, input_stream, env)
+        if refusal is not None:
+            return render(refusal, output=options.output, stdout=out, stderr=err)
+        parser_argv = payload.forwarded_argv(path, args, parser_argv)
 
     if tuple(path) == ("config", "sync") and getattr(args, "runtime_target", None) is None:
         # --profile names the runtime whose living parameters are synchronized.

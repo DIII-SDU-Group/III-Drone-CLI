@@ -257,6 +257,7 @@ def test_every_existing_parser_leaf_is_inventory_covered():
         "opti-track",
         "gc",
         "viz",
+        "payload",
     }
     # Future providers must select from this declared universal contract surface.
     assert {
