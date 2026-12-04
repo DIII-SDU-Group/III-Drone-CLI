@@ -113,7 +113,7 @@ def test_tail_file_follows_direct_log_path(monkeypatch, tmp_path):
     monkeypatch.setattr(system.subprocess, "run", fake_run)
 
     assert system._tail_file(log_file, follow=True) == 0
-    assert calls == [["tail", "-f", str(log_file)]]
+    assert calls == [["tail", "-F", str(log_file)]]
 
 
 def test_shutdown_treats_not_booted_daemon_as_success(monkeypatch, capsys):
@@ -253,12 +253,40 @@ def test_boot_replaces_stale_tmux_session_when_daemon_was_rebooted(monkeypatch):
 
     monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
     monkeypatch.setattr(system, "TmuxHandler", _Tmux)
+    monkeypatch.setattr(
+        system,
+        "_sim_mission_catalog_preflight",
+        lambda: {"rebuilt": False, "catalog_hash": "sha256:" + "a" * 64},
+    )
 
     with pytest.raises(SystemExit) as exc_info:
         system.boot(SimpleNamespace(attach=False))
 
     assert exc_info.value.code == 0
     assert events == [("kill", "iii_sim"), ("start", "iii_sim", False)]
+
+
+def test_boot_reports_daemon_policy_rejection_as_operator_failure(monkeypatch, capsys):
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    # The flight controller carries the profile's PX4 baseline.
+    monkeypatch.setattr(system, "_px4_baseline_gate", lambda profile: None)
+
+    class _Client:
+        def boot(self, profile):
+            assert profile == "opti_track"
+            raise RuntimeError(
+                "aircraft configuration is not receiver-reconciled; "
+                "runtime mutation is forbidden"
+            )
+
+    monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
+
+    with pytest.raises(SystemExit) as exc_info:
+        system.boot(SimpleNamespace(attach=False, profile="opti_track"))
+
+    assert exc_info.value.code == 1
+    assert "not receiver-reconciled" in capsys.readouterr().out
 
 
 def test_daemon_restart_wraps_systemctl(monkeypatch):
@@ -284,6 +312,27 @@ def test_daemon_restart_wraps_systemctl(monkeypatch):
     if os.geteuid() != 0:
         expected_command = ["sudo", "-n", *expected_command]
     assert calls == [expected_command]
+
+
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_daemon_and_api_stop_and_restart_never_wait_for_the_cable(monkeypatch, action):
+    # Restarting onboard software is allowed while the aircraft hangs on the
+    # cable (the charger/gripper node adopts the board's state on start-up):
+    # nothing is read before systemctl runs.
+    import importlib.util
+
+    assert importlib.util.find_spec("iii.cable_hold_check") is None
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    monkeypatch.setenv("III_SYSTEMD_DAEMON_SERVICE", "test-daemon.service")
+    system = importlib.import_module("iii.system")
+    assert not hasattr(system, "_refuse_on_the_cable")
+    assert not hasattr(importlib.import_module("iii.api"), "_cable_hold_refusal")
+    calls = []
+    monkeypatch.setattr(system.subprocess, "run", lambda cmd, **_: calls.append(cmd) or SimpleNamespace(returncode=0))
+    with pytest.raises(SystemExit) as exc_info:
+        system.daemon(SimpleNamespace(daemon_action=action))
+    assert exc_info.value.code == 0
+    assert [command[-2:] for command in calls] == [[action, "test-daemon.service"]]
 
 
 def test_daemon_logs_wraps_journalctl(monkeypatch):

@@ -1,150 +1,173 @@
-# III-Drone-CLI
+# III CLI
 
-`iii` is the command-line entry point for building, deploying, configuring, and operating the III system from host, container, development, or remote environments.
+The III CLI is a convenience layer for direct developer work on the aircraft.
+It intentionally does not implement release bundles, signing, a receiver,
+enrollment, replay nonces, or qualification gates.
 
-## Package Role
+The standalone workspace installer (`scripts/install_gc.py --profile dev` or
+`--profile deploy`) also installs this CLI natively on a Linux x86_64 ground
+computer. Its `~/.local/bin/iii` wrapper selects the installed checkout. Use
+`--runtime-target sim|hil|opti_track|real` for runtime-facing commands on that
+computer; SIM routes into the checkout-labeled devcontainer and the other
+targets route to a configured Pi over SSH after a CLI source-identity check.
+Set `III_SSH_HOST` or source the matching workstation profile before a Pi
+command. Inside the devcontainer or Pi, source the local `setup/` profile and
+run `iii` directly without a remote hop. `iii qgc` operates the host-native
+pinned QGroundControl service; `iii api` controls the selected runtime API
+service, and `iii flight-data` shows the flights the selected runtime
+records (rosbag, III logs and PX4 logs per flight) and pulls them here.
 
-The CLI package provides:
-
-- the top-level `iii` command dispatcher
-- subcommands for system control, configuration access, build flows, and deployment flows
-- thin environment-specific wrappers around daemon-backed system actions, the
-  runtime API remote-control client, tmux sessions, container helpers, and
-  SSH-based deployment/administration
-
-## Universal Result And Operation Contract
-
-Every executable parser leaf is dispatched through one versioned
-`iii.command-result/v1` envelope. Human and JSON renderings use the same
-summary, findings, operation state, context, evidence, payload, and ordered
-`next_actions[]`; commands never need to parse terminal decoration to decide
-what happened.
-
-Universal controls may appear before or after the command path:
+## Direct aircraft loop
 
 ```bash
-iii system status --output=json
-iii system start --dry-run --output=json
-iii system start --operation-id <id> --confirm --non-interactive --output=json
-iii system start --operation-id <id> --resume --confirm --non-interactive
+iii host provision --host iii.local
+iii deploy dev --host iii.local --build --restart
+iii host inspect --host iii.local
+iii px4 inspect --host iii.local
 ```
 
-Mutating commands retain an exact, content-addressed plan and atomic operation
-state under `III_OPERATION_STATE_DIR` or the platform state directory.
-`--dry-run` performs no mutation. Non-interactive mutation requires
-`--confirm`; any nested host/password prompt is rejected as
-`III_REQUIRED_INPUT`. Reusing an operation ID with different argv or context is
-rejected, while replaying an already completed operation is a no-op. Ctrl-C
-returns status 130, retains the checkpoint, and emits an exact reattach command.
+When a `.local` host such as `iii.local` does not resolve (mDNS can be slow
+right after the Pi boots), the Pi-facing commands retry once and then use the
+address the name last resolved to, with one `Note:` line; SSH verifies that
+address against the name's known host key (`HostKeyAlias`). Without a
+remembered address they are refused with `III_HOST_UNRESOLVED`; pass the Pi's
+IPv4 address with `--host`. See the workspace's
+`docs/ground-computer-installation.md`.
 
-Structured stdout contains one JSON object only. Legacy handler output is
-captured into the envelope payload, including child-process stdout, while
-diagnostics use stderr. Help, parser errors, missing environment setup, and
-internal errors use the same result and next-action contract.
+`iii deploy dev` uses normal SSH and rsync to synchronize the clean direct
+children of `src/`, plus `setup/`, `scripts/`, `tools/`, and `deployment/`, into
+`/home/iii/ws`. By default, source-only deploys leave dirty source components
+local; `--build` includes all dirty source components to match the cross-built
+install tree. Use
+`--path src/<component>` to deliberately synchronize a work-in-progress
+component. Add `--mirror` only when the remote workspace should exactly match
+the selected local source. `--dry-run` previews a command without
+connecting or copying.
 
-## Supported Modes
+Human `deploy dev` runs print the target, workspace, and plan first, followed
+by a `[start]` and a `[done]`/`[fail]` line with the elapsed time for each
+stage: the cross-build, Pi workspace setup, source sync, install sync, Pi CLI
+installation, and restart. After syncing, deployment installs
+`/usr/local/bin/iii` and `$HOME/.local/bin/iii` for the SSH login as links to
+the workspace entry point (`/home/iii/.local/bin/iii` for the default account),
+then verifies `iii --help` over SSH before any requested restart.
 
-The CLI behavior depends on `CLI_CONFIGURATION`:
+While a stage runs, a terminal shows one live line with what is happening and
+for how long. During `--build` it names the cross-build's phase (starting the
+builder, building packages, the Micro XRCE-DDS agent, finishing the install
+tree); while colcon builds it shows packages done/total, the packages building
+now with their elapsed time and make/CMake percentage, and an estimate of the
+remaining time from earlier builds. Each finished package gets a line with its
+duration and whether it was rebuilt or up to date; a failed package gets a
+`[FAILED]` line with its colcon log and its first error lines. The syncs show
+rsync's files, bytes, and rate (`--info=progress2`). The run ends with one
+summary line, for example:
 
-- `host`: forwards many commands into the CLI container or local tmux workflows
-- `container`: runs against the local system daemon inside a containerized environment
-- `dev`: runs against the local system daemon inside the devcontainer
-- `remote`: uses `iii-runtime-api` for runtime-control commands and SSH-driven
-  helpers for deployment, sync, install, and explicit admin workflows
-
-## System Commands
-
-`iii system ...` is the operator-facing control surface for the supervision daemon. `iii system boot` requires systemd and starts `iii-system-daemon.service` when the daemon is not already running.
-
-Core commands:
-
-```bash
-iii system boot
-iii system attach
-iii system start
-iii system stop
-iii system restart
-iii system status
-iii system logs <entity_id>
+```text
+[start] cross-build log=/home/ffn/.local/state/iii/developer-deployments/logs/command-….log
+  builder started (3.0 s)
+  [ 1/16] dynmsg up to date (0.5 s)
+  …
+  [13/16] iii_drone_core rebuilt (1 min 48 s)
+  building 13/16 · iii_drone_mission 51 s 40% · about 2 min 55 s left · 4 min 10 s in all
 ```
 
-Systemd daemon ownership is exposed through:
-
-```bash
-iii system daemon start
-iii system daemon stop
-iii system daemon restart
-iii system daemon status
-iii system daemon logs
-iii system daemon logs --follow
+```text
+Deployment finished in 9 min 12 s: cross-build 7 min 20 s (8 of 16 packages rebuilt, 8 up to date); synced 1,268 files changed, 121.5 MB; restart 6.2 s.
 ```
 
-Daemon-managed services use an explicit service scope:
+When the progress stream (stderr) is not a terminal there is no live line:
+the stage and package lines remain and a plain heartbeat follows every 20 s.
+`--json` keeps stdout machine-readable and writes no progress; the receipt and
+the JSON payload carry the same `totals` (time per stage, packages rebuilt and
+up to date, bytes and files synced). The estimate uses
+`cross-build-timings.json` beside the deployment receipts, which each
+successful cross-build updates (the first one starts from the builder's own
+colcon logs). Command output is kept unchanged in the deployment receipt's
+adjacent `logs/` directory; failures show the command, log path, and a short
+diagnostic tail.
 
-```bash
-iii system service list
-iii system service start micro_ros_agent
-iii system service stop micro_ros_agent
-iii system service restart micro_ros_agent
-```
+`iii host image write --image <image> --device /dev/<device>` writes a supplied
+Pi image directly. It has no image signing or staging protocol.
 
-Service logs use the same log command as launched entities:
+`iii host provision --profile hil|real|opti_track` writes the aircraft
+runtime environment, including the stack's ROS 2 domain (`--ros-domain-id`,
+default 42; the flight controller's `UXRCE_DDS_DOM_ID` must equal it). For a
+lab or field Wi-Fi network, add `--wifi-ssid <ssid>` and either
+`--wifi-psk-file <owner-only file outside the checkout>` or the interactive
+passphrase prompt, plus `--wifi-country <CC>` where needed. The passphrase
+reaches Ansible only through a temporary owner-only variables file and is
+stored only on the Pi. `real` and `opti_track` require a Wi-Fi client and each
+keep their own on the Pi: give it once, and later provisioning of that profile
+activates it again. For `hil` it is optional, and `--remove-wifi` removes it.
 
-```bash
-iii system logs micro_ros_agent
-```
+`iii host provision` and `iii deploy dev` both end by restarting the system
+daemon and the Runtime API. They are refused unless the aircraft is provably
+disarmed and landed (a Pi on `hil` or without a profile passes); `--force`
+proceeds when that state cannot be read, never when the aircraft is reported
+armed or in flight.
 
-## Remote Runtime API Mode
+`iii px4 param-baseline --profile hil|real|opti_track --host <pi>` brings the
+flight controller to the profile's PX4 baseline (the standalone parameter
+file `deployment/px4/parameters/<profile>.params`): it shows
+the differing parameters, writes them after confirmation, reboots the flight
+controller and verifies. It goes through the Pi's MAVLink link when the Pi
+runs the same profile, otherwise over the flight controller's USB port on this
+computer, and refuses unless PX4 reports disarmed and landed. On `real` and
+`opti_track`, `iii system boot` and `iii system start` are refused while the
+flight controller differs from the baseline.
 
-Set these on the operator machine for remote runtime-control commands:
+`iii px4 reboot --host <pi>` reboots the flight controller through the Pi's
+PX4 link (the system daemon sends it), for parameters that only take effect
+after a reboot. It is refused (exit 20, with the reason and how to resolve it)
+unless PX4 reports the aircraft disarmed and landed, no mission or custom
+operation is active, no PX4 log downloads, no parameter baseline is being
+written, no lifecycle command runs and III's flight stack is stopped.
+`--force` proceeds only when the vehicle state cannot be read, never when
+the aircraft is armed or in flight. `--restart-iii` stops III, reboots and
+starts III again. The command waits until PX4's heartbeat and parameters are
+back and reports how long that took; `--dry-run` only reports whether it
+would go ahead. When `iii px4 param-baseline` writes parameters through the
+Pi but may not reboot (for example, III is running), it names
+`iii px4 reboot` as the next action.
 
-```bash
-export CLI_CONFIGURATION=remote
-export III_RUNTIME_API_URL=http://<runtime-host>:8765
-export III_RUNTIME_API_CLI_TOKEN=<remote-cli-token>
-```
+`iii overview status` shows the stored powerline overview and pylon endpoints
+of the runtime host's profile: whether each is usable now, its capture record
+(UTC capture time and age, profile, RTK fix with eph/epv, flight) and why it is
+not usable. It warns about a capture older than 12 h, which may come from an
+earlier RTK base session. `iii overview clear powerline|pylons|all` removes them
+(memory, file and backup). Both are routed to the runtime host like
+`iii mission`. The workspace's `docs/field-inspection-operations.md` (Stored
+overviews) has the capture procedure.
 
-Remote `iii system status`, runtime mutations, entity/service lists, and log
-reads use `iii-runtime-api`. They are not implemented by forwarding shell
-commands over SSH. Mutating remote CLI commands are rejected while an active
-browser GUI session holds the operator lease; read-only status/list/log
-operations remain available.
+`iii payload gripper close|open [--bench]` commands the magnetic charger
+gripper through the charger/gripper node on the runtime host (routed there
+like `iii system`). `close` arms it (always accepted); `open` goes through the
+node's gate, which refuses it unless the board already reports OPEN or PX4
+reports the aircraft armed and airborne with upward thrust, and prints the
+node's reason. Neither sets the operator override, which is the GUI's alone. `open --bench` is the bench override for an aircraft disarmed
+on a stand on the ground (props off, a test conductor latched, a person
+holding it): it needs an operator at a terminal (refused with `--json`,
+`--non-interactive`, `--confirm`, a non-terminal stdin or `III_AGENT_TOOL`;
+routed with `ssh -tt`), checks PX4 disarmed and landed, Core on the ground, no
+mission or cable mission mode, the open flight and the flight-data timelines
+(no cable landing since the last disarm with the gripper open), prints a
+`BENCH OVERRIDE` warning, asks for the service's confirmation sentence typed
+exactly, checks again and calls `/payload/charger_gripper/bench_open` once.
+The workspace's `docs/ground-control-and-operator-tools.md` has the procedure
+and `docs/charger-gripper-safety.md` the rules.
 
-SSH remains available for deployment and administration commands such as
-workspace sync, install, and `iii deploy ssh`.
+`iii host clock sync --profile real|opti_track --host <pi> --confirm` runs on
+the ground computer (ground control calls it for an aircraft whose clock is
+unsettled). It refuses unless the runtime API shows the aircraft disarmed and
+landed, steps a Pi that follows a time source, otherwise adds this ground
+computer as a runtime-only chrony source on the Pi (its chrony must `allow` the
+Pi), and exits 0 only once chrony reports `Leap status: Normal` within 0.1 s,
+in at most 40 s.
 
-## Module Map
-
-- `__main__.py`: top-level argument parser and subcommand dispatcher
-- `system.py`: user-facing system-management command wiring
-- `system_client.py`: compatibility wrapper for the runtime-owned Unix-socket
-  daemon client
-- `runtime_api_client.py`: HTTP client for remote `iii-runtime-api` runtime
-  control and logs
-- `config.py`: launches or forwards the configuration client
-- `build.py`: container-image, workspace, and cross-compilation build entry points
-- `deploy.py`: remote deployment/install helpers
-- `container_manager.py`: Docker Compose command wrapper used in host mode
-- `tmux_handler.py`: tmux session management
-- `ssh_manager.py`: SSH, SCP, and rsync helpers for remote workflows
-
-## Tests
-
-Tests cover:
-
-- command dispatch from the top-level parser
-- daemon-client request/response behavior
-- system log selection behavior
-- tmux session materialization
-
-Typical package-only commands:
-
-```bash
-python3 -m pytest tools/III-Drone-CLI/test -q
-```
-
-## Maintenance Guidelines
-
-- keep business logic out of `__main__.py`; it should only dispatch
-- prefer thin environment adapters instead of branching everywhere inside a single function
-- add tests whenever argument composition changes, because regressions here are easy to miss manually
+The system, mission, and configuration commands remain available for normal
+runtime inspection and development. PX4 inspection is read-only and uses the
+profile provisioned on the Pi unless `--profile` selects one; for real and
+OptiTrack it also requires a `/fmu/out/vehicle_status_v1` sample in the
+provisioned ROS domain. Explicit PX4 firmware and parameter changes stay in
+PX4 and QGroundControl tooling.
