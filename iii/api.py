@@ -83,10 +83,34 @@ def _result(
     )
 
 
+def _cable_hold_refusal(action: str, service: str, environment: Mapping[str, str]) -> CommandResult | None:
+    """``stop``/``restart`` read the system daemon's cable hold first (iii.cable_hold_check)."""
+    from .cable_hold_check import check
+
+    verdict = check(f"{action} the Runtime API", profile=environment.get("III_SYSTEM_PROFILE", ""))
+    if verdict.allowed:
+        return None
+    return CommandResult(
+        command=f"iii api {action}",
+        outcome=Outcome.REJECTED,
+        summary=f"The Runtime API service was not {'stopped' if action == 'stop' else 'restarted'}: "
+        "the aircraft may be hanging on the cable.",
+        code=str(verdict.code),
+        findings=(Finding(str(verdict.code), str(verdict.message), field="service"),),
+        payload_schema="iii.runtime-api-service/v1",
+        payload={"service": service, "cable_hold": dict(verdict.cable_hold or {})},
+        terminal_reason="Nothing that restarts onboard software runs while the aircraft may hang on the cable.",
+    )
+
+
 def _execute(args: argparse.Namespace) -> CommandResult | int:
     action = args.api_action
     environment = _environment(args)
     service = _service(environment)
+    if action in {"stop", "restart"}:
+        refusal = _cable_hold_refusal(action, service, environment)
+        if refusal is not None:
+            return refusal
     if action in {"start", "stop", "restart"}:
         command = ["sudo", "-n", "systemctl", action, service]
     elif action == "status":

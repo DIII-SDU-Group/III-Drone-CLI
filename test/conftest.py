@@ -26,6 +26,22 @@ def _vehicle_gate_allows(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_local_daemon_for_the_cable_hold(monkeypatch, tmp_path):
+    """Unit tests have no Pi daemon: the cable hold check finds none running.
+    Tests of the check itself pass their own daemon client."""
+
+    from types import SimpleNamespace
+
+    from iii import cable_hold_check
+
+    monkeypatch.setattr(
+        cable_hold_check,
+        "_daemon_client",
+        lambda: SimpleNamespace(socket_path=tmp_path / "no-system-daemon.sock"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _host_names_resolve(monkeypatch, tmp_path):
     """Unit tests have no mDNS: .local names resolve, the record stays private."""
 

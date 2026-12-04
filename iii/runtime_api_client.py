@@ -81,6 +81,12 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/vehicle/status")
 
+    def cable_hold(self) -> dict[str, Any]:
+        """Whether the aircraft may hang on the cable (``held``, ``reason``,
+        ``gripper_known_open``, ``inputs``); nothing restarts while held."""
+
+        return self._request("GET", "/cli/cable-hold")
+
     def flight_data_status(self) -> dict[str, Any]:
         """Return the system daemon's flight data state (open flight, PX4 log download, ...)."""
 

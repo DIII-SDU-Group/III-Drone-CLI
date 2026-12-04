@@ -9,6 +9,9 @@ the reboot:
 - PX4 reports the aircraft disarmed and landed (``--force`` proceeds only when
   that state cannot be read, never when it reads armed or in flight);
 - no mission and no custom operation is active;
+- the aircraft may not hang on the cable (the cable hold: the gripper reports
+  CLOSED, Core reports it on the cable or a cable mission mode runs). Neither
+  ``--force`` nor ``--restart-iii`` gets past it, and III is not stopped;
 - no PX4 log downloads and no ``iii px4 param-baseline`` write runs;
 - no lifecycle command (boot, start, stop, ...) runs on the system daemon;
 - III's flight stack is stopped. A reboot drops PX4's uXRCE-DDS link and
@@ -372,8 +375,8 @@ def initialize(subparsers: Any) -> None:
         help="reboot the flight controller through the Pi, only while it is safe",
         description=(
             "Reboot the flight controller (PX4) through the Pi's PX4 link and wait until its heartbeat and "
-            "parameters are back. Refused unless PX4 reports the aircraft disarmed and landed, no mission or "
-            "custom operation is active, no PX4 log downloads, no parameter baseline is being written, no "
+            "parameters are back. Refused unless PX4 reports the aircraft disarmed and landed, it may not hang on "
+            "the cable (never overridable), no mission or custom operation is active, no PX4 log downloads, no parameter baseline is being written, no "
             "lifecycle command runs and III's flight stack is stopped. --dry-run only reports whether it "
             "would go ahead."
         ),
