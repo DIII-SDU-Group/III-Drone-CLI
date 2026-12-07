@@ -128,6 +128,13 @@ stored only on the Pi. `real` and `opti_track` require a Wi-Fi client and each
 keep their own on the Pi: give it once, and later provisioning of that profile
 activates it again. For `hil` it is optional, and `--remove-wifi` removes it.
 
+A run on an already provisioned Pi, such as a profile switch, skips the package
+work the Pi provably has (every package installed, universe and the ROS source
+configured); profile-dependent settings still converge. `--full` forces the
+package-source refresh, an `apt update` and the install check over every
+package. The run summary names the slowest tasks. See
+`docs/host-provisioning.md` in the workspace.
+
 `iii host provision` and `iii deploy dev` both end by restarting the system
 daemon and the Runtime API. They are refused unless the aircraft is provably
 disarmed and landed (a Pi on `hil` or without a profile passes); `--force`

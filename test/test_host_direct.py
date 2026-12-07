@@ -99,6 +99,38 @@ def test_host_provision_selects_the_stack_ros_domain(monkeypatch, tmp_path):
     assert "iii_ros_domain_id=57" in result["payload"]["command"]["command"]
 
 
+def test_host_provision_is_convergent_by_default_and_full_on_request(monkeypatch, tmp_path):
+    """Default runs let the playbook skip package work the Pi provably has;
+    --full forces every package step (roles/apt_baseline, iii_provision_full)."""
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(["--profile", "opti_track", "--dry-run"], monkeypatch, which=None)
+    assert status == 0
+    command = result["payload"]["command"]["command"]
+    assert not any("iii_provision_full" in part for part in command)
+    status, result, _ = _provision(["--profile", "opti_track", "--full", "--dry-run"], monkeypatch, which=None)
+    assert status == 0
+    command = result["payload"]["command"]["command"]
+    assert command[-2:] == ["-e", "iii_provision_full=true"]
+    assert command.count("iii_provision_full=true") == 1
+
+
+def test_a_full_run_says_so_in_its_summary(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "iii.host.vehicle_gate.evaluate", lambda *_args, **_kwargs: SimpleNamespace(allowed=True)
+    )
+    observed = {}
+
+    def run(command, **_kwargs):
+        observed["command"] = command
+        return _Completed()
+
+    status, result, _ = _provision(["--profile", "hil", "--full"], monkeypatch, run=run)
+    assert status == 0
+    assert "-e" in observed["command"] and "iii_provision_full=true" in observed["command"]
+    assert "(full run)" in result["summary"]
+
+
 @pytest.mark.parametrize("domain", ["102", "-1", "forty-two"])
 def test_host_provision_rejects_an_unportable_ros_domain(monkeypatch, tmp_path, domain):
     _provision_workspace(monkeypatch, tmp_path)

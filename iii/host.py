@@ -406,6 +406,7 @@ def _run_ansible(
         raise
     output: list[str] = []
     state = {"task": "starting", "since": clock(), "tasks": 0, "changed": 0, "failed": 0}
+    durations: dict[str, float] = {}
     started = clock()
     lock = threading.Lock()
 
@@ -419,6 +420,7 @@ def _run_ansible(
                 if play:
                     progress.line(f"Play: {play[1] or 'aircraft'}")
                 elif task:
+                    _record_task_duration(durations, state, clock())
                     state.update(task=task[1], since=clock(), tasks=state["tasks"] + 1)
                 elif text.startswith("changed:"):
                     state["changed"] += 1
@@ -441,9 +443,31 @@ def _run_ansible(
         returncode = process.wait()
         reader.join(timeout=5)
         _close_ansible_control_directory(control_directory)
+    with lock:
+        _record_task_duration(durations, state, clock())
     progress.line(f"Provisioning {'finished' if returncode == 0 else 'stopped'} after {_duration(clock() - started)}: "
                   f"{state['tasks']} tasks, {state['changed']} changed, {state['failed']} failed.")
+    slowest = _slowest_tasks(durations)
+    if slowest:
+        progress.line(f"  Slowest: {slowest}")
     return {"command": list(command), "returncode": returncode, "stdout": "".join(output), "stderr": ""}
+
+
+def _record_task_duration(durations: dict[str, float], state: Mapping[str, Any], now: float) -> None:
+    """Add the time since the current task started to its total (looped tasks add up)."""
+
+    if state["tasks"]:
+        durations[state["task"]] = durations.get(state["task"], 0.0) + max(0.0, now - state["since"])
+
+
+def _slowest_tasks(durations: Mapping[str, float], count: int = 3, minimum: float = 1.0) -> str:
+    """The tasks that took longest, for the run summary: where a slow run spent its time."""
+
+    ranked = sorted(
+        ((seconds, task) for task, seconds in durations.items() if seconds >= minimum),
+        key=lambda entry: -entry[0],
+    )[:count]
+    return "; ".join(f"{task} {_duration(seconds)}" for seconds, task in ranked)
 
 
 def _direct_result(
@@ -584,6 +608,11 @@ def provision(args: argparse.Namespace) -> CommandResult:
             ))
     if getattr(args, "remove_wifi", False):
         command.extend(("-e", "iii_wifi_remove=true"))
+    full = bool(getattr(args, "full", False))
+    if full:
+        # Default runs skip package work the Pi provably has (roles/apt_baseline);
+        # --full refreshes the package sources and indexes and checks every package.
+        command.extend(("-e", "iii_provision_full=true"))
     environment = {"ANSIBLE_CONFIG": str(root / "deployment/ansible/ansible.cfg")}
     stream = getattr(args, "_iii_progress_stream", None)
 
@@ -603,8 +632,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
             variables = _write_wifi_variables(Path(private), wifi)
             result = run([*command, "-e", f"@{variables}"])
     success = (
-        "Developer host provisioning completed; the system daemon and the "
-        "Runtime API were restarted."
+        f"Developer host provisioning{' (full run)' if full else ''} completed; the system "
+        "daemon and the Runtime API were restarted."
     )
     notes: tuple[Finding, ...] = ()
     switch = _deferred_wifi_switch(args, wifi, result)
@@ -823,6 +852,15 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "--wifi-hidden",
         action="store_true",
         help="the network does not broadcast its SSID (for example the OptiTrack lab)",
+    )
+    provision_parser.add_argument(
+        "--full",
+        action="store_true",
+        help=(
+            "run every package step: refresh the Ubuntu universe and ROS package sources, "
+            "update the apt indexes and check every package (default: skip the package "
+            "work the Pi provably has already)"
+        ),
     )
     provision_parser.add_argument(
         "--force",
