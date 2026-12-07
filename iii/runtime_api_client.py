@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -106,6 +106,15 @@ class RuntimeApiClient:
         """Compare the flight controller's parameters with the profile's baseline."""
 
         return self._request("GET", "/cli/px4/parameter-baseline")
+
+    def px4_parameters(self, names: Sequence[str] | None = None) -> dict[str, Any]:
+        """Read the flight controller's parameters through the Pi; nothing is written.
+
+        With names those parameters, otherwise every parameter PX4 lists.
+        """
+
+        query = f"?{urlencode([('name', name) for name in names])}" if names else ""
+        return self._request("GET", f"/cli/px4/parameters{query}")
 
     def apply_px4_parameter_baseline(self) -> dict[str, Any]:
         """Write the baseline through the Pi and reboot the flight controller."""

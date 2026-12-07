@@ -117,6 +117,21 @@ computer, and refuses unless PX4 reports disarmed and landed. On `real` and
 `opti_track`, `iii system boot` and `iii system start` are refused while the
 flight controller differs from the baseline.
 
+`iii px4 param-baseline --profile <profile> --adopt [--add NAME ...]
+[--snapshot] --host <pi>` goes the other way: it reads the flight controller
+over the same path (the Pi's `GET /cli/px4/parameters`, or USB), shows
+`NAME: baseline → flight controller`, and after confirmation writes the flight
+controller's values into the baseline files of this workspace checkout, in
+place (only the value field; comments, order and types stay). It only reads
+the flight controller: it never writes to it and never reboots it. A
+parameter `real` and `opti_track` both hold with the same value is adopted
+into both; `hil` is never shared. `--add NAME` appends a parameter the
+baseline lacks (named profile only), `--snapshot` also saves every parameter
+to `deployment/px4/snapshots/<profile>-<date>.params` (never overwritten).
+`--dry-run` retains the plan with the exact values read; confirming it is
+refused if they changed since. It never commits, and it refuses on the Pi's
+own CLI. See `docs/px4-parameter-baselines.md` in the workspace.
+
 `iii px4 reboot --host <pi>` reboots the flight controller through the Pi's
 PX4 link (the system daemon sends it), for parameters that only take effect
 after a reboot. It is refused (exit 20, with the reason and how to resolve it)

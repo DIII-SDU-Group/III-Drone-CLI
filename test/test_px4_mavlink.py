@@ -20,6 +20,16 @@ GOLDEN = {
         struct.pack("<hBB16s", -1, 1, 1, b"EKF2_EV_CTRL"),
         "fd10000000ffbf140000ffff0101454b46325f45565f4354524c772f",
     ),
+    "param_request_list": (
+        mavlink.PARAM_REQUEST_LIST,
+        struct.pack("<BB", 1, 1),
+        "fd02000000ffbf15000001015d5f",
+    ),
+    "param_request_read_by_index": (
+        mavlink.PARAM_REQUEST_READ,
+        struct.pack("<hBB16s", 5, 1, 1, b""),
+        "fd04000000ffbf140000050001018544",
+    ),
     "param_set": (
         mavlink.PARAM_SET,
         struct.pack("<4sBB16sB", struct.pack("<f", 1.5), 1, 1, b"EKF2_EV_CTRL", 9),
@@ -56,15 +66,23 @@ def test_the_decoder_resynchronizes_and_restores_truncated_payloads():
 class _Px4:
     """The flight controller's end of the link, speaking through the same codec."""
 
-    def __init__(self, parameters, *, armed=False, landed=True, silent=False):
+    def __init__(self, parameters, *, armed=False, landed=True, silent=False, lose=(), unlisted=()):
         self.parameters = dict(parameters)
         self.armed, self.landed, self.silent = armed, landed, silent
         self.rebooted = False
+        # List indices lost on their first transfer, and parameters PX4 does
+        # not list (no module uses them) but reads by name.
+        self.lose, self.unlisted = set(lose), set(unlisted)
+        self.list_requests = 0
+        self.index_reads: list[int] = []
         self._decoder = mavlink.Decoder()
         self._out = bytearray()
 
     def _send(self, message_id, payload):
         self._out += mavlink.encode(message_id, payload, system=1, component=1)
+
+    def _listed(self):
+        return [name for name in sorted(self.parameters) if name not in self.unlisted]
 
     def _value(self, name):
         value = self.parameters[name]
@@ -73,7 +91,12 @@ class _Px4:
             if isinstance(value, float)
             else (struct.pack("<i", value), mavlink.MAV_PARAM_TYPE_INT32)
         )
-        self._send(mavlink.PARAM_VALUE, struct.pack("<4sHH16sB", raw, 900, 0, name.encode(), kind))
+        listed = self._listed()
+        index = listed.index(name) if name in listed else 65535
+        self._send(
+            mavlink.PARAM_VALUE,
+            struct.pack("<4sHH16sB", raw, len(listed), index, name.encode(), kind),
+        )
 
     def write(self, data):
         for frame in self._decoder.feed(data):
@@ -83,8 +106,20 @@ class _Px4:
                 base_mode = 128 if self.armed else 0
                 self._send(mavlink.HEARTBEAT, struct.pack("<IBBBBB", 0, 2, 12, base_mode, 3, 3))
             elif frame.message_id == mavlink.PARAM_REQUEST_READ:
+                index = struct.unpack("<h", frame.payload[:2])[0]
                 name = frame.payload[4:20].rstrip(b"\x00").decode()
-                if name in self.parameters:
+                if index >= 0:
+                    self.index_reads.append(index)
+                    if index < len(self._listed()):
+                        self._value(self._listed()[index])
+                elif name in self.parameters:
+                    self._value(name)
+            elif frame.message_id == mavlink.PARAM_REQUEST_LIST:
+                self.list_requests += 1
+                for index, name in enumerate(self._listed()):
+                    if index in self.lose:
+                        self.lose.discard(index)
+                        continue
                     self._value(name)
             elif frame.message_id == mavlink.PARAM_SET:
                 raw, _, _, identifier, kind = struct.unpack("<4sBB16sB", frame.payload)
@@ -155,3 +190,26 @@ def test_reboot_is_commanded_and_a_silent_port_fails_loudly():
     assert px4.rebooted
     with pytest.raises(mavlink.MavlinkError, match="no PX4 heartbeat"):
         _link(_Px4({}, silent=True))
+
+
+def test_every_parameter_is_read_from_the_list_and_lost_ones_by_index():
+    parameters = {f"P_{n:03d}": (n if n % 2 else float(n) / 4) for n in range(40)}
+    parameters["SENS_EN_INA226"] = 0
+    px4 = _Px4(parameters, lose={3, 17, 39}, unlisted={"SENS_EN_INA226"})
+    link = _link(px4)
+    values = link.read_all_parameters()
+    assert px4.list_requests == 1
+    assert sorted(px4.index_reads) == [3, 17, 39]
+    # PX4 lists only the parameters its modules use; read the others by name.
+    assert "SENS_EN_INA226" not in values
+    assert values == {name: value for name, value in parameters.items() if name != "SENS_EN_INA226"}
+    assert isinstance(values["P_001"], int) and isinstance(values["P_002"], float)
+    assert link.read_parameters(["SENS_EN_INA226"]) == {"SENS_EN_INA226": 0}
+
+
+def test_a_flight_controller_that_never_lists_its_parameters_fails_loudly():
+    px4 = _Px4({"A": 1})
+    link = _link(px4)
+    px4.silent = True
+    with pytest.raises(mavlink.MavlinkError, match="did not answer the parameter list request"):
+        link.read_all_parameters()

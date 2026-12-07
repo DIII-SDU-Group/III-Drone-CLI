@@ -2,7 +2,7 @@
 
 `iii px4 param-baseline` falls back to the flight controller's USB port when
 the Pi has no MAVLink link to it. That needs only a handful of messages
-(heartbeat, parameter read and write, landed state, reboot), so they are
+(heartbeat, parameter list, read and write, landed state, reboot), so they are
 encoded here without a MAVLink library: the ground computer's CLI stays free
 of binary dependencies.
 
@@ -27,6 +27,7 @@ MAGIC_V1 = 0xFE
 
 HEARTBEAT = 0
 PARAM_REQUEST_READ = 20
+PARAM_REQUEST_LIST = 21
 PARAM_VALUE = 22
 PARAM_SET = 23
 COMMAND_LONG = 76
@@ -37,6 +38,7 @@ EXTENDED_SYS_STATE = 245
 _MESSAGES = {
     HEARTBEAT: (50, 9),
     PARAM_REQUEST_READ: (214, 20),
+    PARAM_REQUEST_LIST: (159, 2),
     PARAM_VALUE: (220, 25),
     PARAM_SET: (168, 23),
     COMMAND_LONG: (152, 33),
@@ -301,6 +303,14 @@ class Px4Link:
             return struct.unpack("<f", raw)[0]
         raise MavlinkError(f"unsupported PX4 parameter type {parameter_type}")
 
+    @classmethod
+    def _decode_listed(cls, frame: Frame) -> tuple[str, int | float, int, int]:
+        """(name, value, count, index) of a PARAM_VALUE."""
+
+        _, count, index, identifier, _ = struct.unpack("<4sHH16sB", frame.payload)
+        name = identifier.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        return name, cls._decode_value(frame), count, index
+
     def _await_value(self, name: str, timeout: float) -> int | float | None:
         identifier = _parameter_id(name)
         frame = self._receive(
@@ -325,6 +335,51 @@ class Px4Link:
 
     def read_parameters(self, names: list[str]) -> dict[str, int | float | None]:
         return {name: self.read_parameter(name) for name in names}
+
+    def read_all_parameters(self, *, timeout: float = 90.0, attempts: int = 3) -> dict[str, int | float]:
+        """Every parameter PX4 lists, typed as PX4 stores it; nothing is written.
+
+        PX4 answers a parameter list request with all its parameters, each
+        with its index and the total count. Indices lost on the way are asked
+        for again one by one, whenever the link stays quiet for a second.
+        """
+
+        system = self._require()
+        listed: dict[int, tuple[str, int | float]] = {}
+        count: int | None = None
+        requests = 0
+        deadline = self._clock() + timeout
+        while count is None or len(listed) < count:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise MavlinkError(
+                    f"PX4 sent {len(listed)} of {count if count is not None else 'its'} "
+                    f"parameters within {timeout:.0f} s"
+                )
+            if count is None and requests == 0:
+                self._send(PARAM_REQUEST_LIST, struct.pack("<BB", system, self.component))
+                requests += 1
+            frame = self._receive(
+                min(remaining, 1.0), lambda frame: frame.message_id == PARAM_VALUE
+            )
+            if frame is not None:
+                name, value, total, index = self._decode_listed(frame)
+                # An echo of a single write carries no list position.
+                if total and index < total:
+                    count = max(count or 0, total)
+                    listed[index] = (name, value)
+                continue
+            if count is None:
+                if requests >= attempts:
+                    raise MavlinkError("PX4 did not answer the parameter list request")
+                self._send(PARAM_REQUEST_LIST, struct.pack("<BB", system, self.component))
+                requests += 1
+                continue
+            for index in [i for i in range(count) if i not in listed][:32]:
+                self._send(
+                    PARAM_REQUEST_READ, struct.pack("<hBB16s", index, system, self.component, b"")
+                )
+        return dict(listed[index] for index in sorted(listed))
 
     def write_parameter(self, name: str, value: int | float, *, attempts: int = 3) -> None:
         """Set a parameter with the type of the given value and await PX4's echo."""

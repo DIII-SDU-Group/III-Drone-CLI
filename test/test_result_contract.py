@@ -339,6 +339,34 @@ def test_completed_operation_is_idempotent_and_does_not_repeat(monkeypatch, tmp_
     assert called == [True]
 
 
+def test_a_preflight_with_nothing_to_change_neither_asks_nor_retains_a_plan(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    monkeypatch.setenv("III_OPERATION_STATE_DIR", str(tmp_path))
+    called = []
+    arguments = argparse.Namespace(func=lambda _args: called.append(True))
+    spec = CommandSpec(
+        ("px4", "param-baseline"),
+        mutating=True,
+        plan_provider=lambda _args: {
+            "schema": "iii.test/v1",
+            "no_change": {"code": "III_TEST_NOTHING", "summary": "Nothing differs."},
+        },
+    )
+    prompts = StringIO()
+    result, _ = invoke(
+        args=arguments,
+        spec=spec,
+        argv=["px4", "param-baseline"],
+        options=UniversalOptions(operation_id="iii-nothing-test"),
+        input_stream=StringIO(""),
+        error_stream=prompts,
+    )
+    assert result.outcome is Outcome.SUCCESS and result.code == "III_TEST_NOTHING"
+    assert result.summary == "Nothing differs."
+    assert prompts.getvalue() == "" and called == []
+    assert OperationStore(tmp_path).load_plan("iii-nothing-test") is None
+
+
 def test_operation_id_rejects_changed_argv(monkeypatch, tmp_path):
     monkeypatch.setenv("CLI_CONFIGURATION", "dev")
     monkeypatch.setenv("III_OPERATION_STATE_DIR", str(tmp_path))

@@ -474,6 +474,17 @@ def _capture_child_stdout(destination: StringIO) -> Iterator[None]:
         os.close(saved_stdout)
 
 
+def _nothing_to_change(preflight: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """A plan provider's ``no_change`` (``{"code", "summary"}``): nothing to do."""
+
+    if not isinstance(preflight, Mapping):
+        return None
+    unchanged = preflight.get("no_change")
+    if isinstance(unchanged, Mapping) and unchanged.get("code") and unchanged.get("summary"):
+        return unchanged
+    return None
+
+
 def _retained_plan(
     *,
     store: OperationStore,
@@ -655,6 +666,24 @@ def invoke(
                 )
             except Exception as exc:
                 raise OperationError(f"operation preflight rejected: {exc}") from exc
+            unchanged = _nothing_to_change(preflight)
+            if unchanged is not None:
+                # The preflight found nothing to do: report it without
+                # retaining a plan or asking for confirmation.
+                return (
+                    CommandResult(
+                        command=spec.identity,
+                        outcome=Outcome.SUCCESS,
+                        summary=str(unchanged["summary"]),
+                        code=str(unchanged["code"]),
+                        target=target,
+                        profile=profile,
+                        payload_schema=str(preflight.get("schema") or "iii.cli-operation-plan/v1"),
+                        payload=dict(preflight),
+                        terminal_reason="Nothing differs, so nothing was planned or changed.",
+                    ),
+                    "",
+                )
             plan, state = _retained_plan(
                 store=store,
                 identifier=identifier,

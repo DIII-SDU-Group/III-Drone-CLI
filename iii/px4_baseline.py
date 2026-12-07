@@ -10,6 +10,10 @@ It reaches the flight controller through the Pi when the Pi is provisioned
 for the same profile and its Runtime API has a live MAVLink link. Otherwise it
 falls back to the flight controller's USB port on this computer. Without
 either it fails.
+
+`--adopt` goes the other way (px4_adopt): it reads the flight controller over
+the same path and writes its values into the baseline files of this
+workspace; it never writes to the flight controller.
 """
 
 from __future__ import annotations
@@ -131,6 +135,12 @@ def _show(differences: list[dict[str, Any]], path: str) -> None:
 def plan(args: argparse.Namespace) -> dict[str, Any]:
     """Choose the path to the flight controller and read what would change."""
 
+    if getattr(args, "adopt", False):
+        from . import px4_adopt
+
+        return px4_adopt.plan(args)
+    if getattr(args, "add", None) or getattr(args, "snapshot", False):
+        raise RuntimeError("--add and --snapshot work with --adopt only")
     from iii_drone_contracts.px4_parameters import mismatches
 
     pi_state, pi_problem = _pi_state(args)
@@ -359,6 +369,10 @@ def _apply_through_usb(args: argparse.Namespace, payload: dict[str, Any]) -> Com
 
 def apply(args: argparse.Namespace) -> CommandResult:
     payload = dict(args._iii_retained_plan["preflight"])
+    if payload.get("mode") == "adopt":
+        from . import px4_adopt
+
+        return px4_adopt.apply(args, payload)
     if payload["path"] == "pi":
         return _apply_through_pi(args, payload)
     return _apply_through_usb(args, payload)
@@ -367,14 +381,26 @@ def apply(args: argparse.Namespace) -> CommandResult:
 def initialize(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "param-baseline",
-        help="set the flight controller's parameters to a profile's PX4 baseline",
+        help=(
+            "set the flight controller's parameters to a profile's PX4 baseline, or "
+            "(--adopt) take its values into the baseline"
+        ),
         description=(
             "Compare the flight controller with the profile's baseline in "
             "deployment/px4/parameters, show the difference, then write it, reboot the flight "
             "controller and verify. Refuses unless PX4 reports the aircraft disarmed "
             "and landed. Uses the Pi's MAVLink link when the Pi runs the same "
             "profile, otherwise the flight controller's USB port on this computer. "
-            "--dry-run only shows the difference."
+            "--dry-run only shows the difference. "
+            "With --adopt it goes the other way: it reads the flight controller over the "
+            "same path, shows `NAME: baseline \u2192 flight controller`, and after "
+            "confirmation writes the flight controller's values into the baseline files of "
+            "this workspace checkout (only the value field of existing rows; comments, order "
+            "and types stay). It only reads the flight controller: it never writes to it and "
+            "never reboots it, so it needs no disarmed or landed state. real and opti_track "
+            "are the same aircraft: a parameter both hold with the same value is adopted into "
+            "both, one that differs into the named profile only; hil shares nothing. Run it "
+            "from the workstation or laptop checkout, not on the Pi; it never commits."
         ),
     )
     parser.add_argument("--profile", choices=PROFILES, required=True)
@@ -383,6 +409,35 @@ def initialize(subparsers: Any) -> None:
         "--usb-device",
         metavar="PATH",
         help=f"flight controller serial device for the USB path (default: {_USB_GLOB})",
+    )
+    parser.add_argument(
+        "--adopt",
+        action="store_true",
+        help=(
+            "take the flight controller's current values into the profile's baseline file "
+            "(and, for parameters real and opti_track share with the same value, into the "
+            "other one) in this workspace. Only reads the flight controller: never writes "
+            "to it and never reboots it"
+        ),
+    )
+    parser.add_argument(
+        "--add",
+        action="append",
+        metavar="NAME",
+        help=(
+            "with --adopt: also add this flight controller parameter, which the baseline "
+            "does not hold yet, with its current value and type (repeatable). Affects the "
+            "named profile only"
+        ),
+    )
+    parser.add_argument(
+        "--snapshot",
+        action="store_true",
+        help=(
+            "with --adopt: also save every flight controller parameter to "
+            "deployment/px4/snapshots/<profile>-<YYYY-MM-DD>.params (never overwritten: "
+            "-2, -3, ... when it exists)"
+        ),
     )
     parser.add_argument(
         "--ros-domain-id",
