@@ -530,6 +530,167 @@ def _pi_cli_install_command(remote_workspace: str) -> str:
     )
 
 
+def _stage_runner(
+    *,
+    state: dict[str, Any],
+    progress: _Progress,
+    view: Any,
+    logs: Path,
+    dry_run: bool,
+) -> Any:
+    """One stage at a time: its log, live progress, ``[start]``/``[done]`` lines, result.
+
+    Shared by ``iii deploy dev`` and ``iii deploy build`` so both show the same
+    progress and record the same per-stage results in ``state["results"]``.
+    """
+
+    def run_stage(
+        command: Sequence[str],
+        stage: str,
+        *,
+        timeout_seconds: float | None = None,
+        monitor_factory: Any = None,
+    ) -> dict[str, Any]:
+        log_path = logs / f"command-{time_ns()}.log"
+        state.update(
+            current_stage=stage,
+            current_command=list(command),
+            current_log=str(log_path),
+        )
+        if progress is not None and not dry_run:
+            progress.write(f"[start] {stage} log={log_path}\n")
+            progress.flush()
+        monitor = None
+        if not dry_run:
+            view.enabled = view.enabled and progress.enabled
+            monitor = (
+                monitor_factory(view, log_path)
+                if monitor_factory is not None
+                else deploy_progress.StageMonitor(view, _STAGE_ACTIVITY.get(stage, stage))
+            )
+        stage_started = monotonic()
+        result = _run(
+            command,
+            dry_run=dry_run,
+            stage=stage,
+            log_root=logs,
+            log_path=log_path,
+            # A terminal shows the live line instead of the plain heartbeat.
+            progress=progress.raw_stream if not dry_run and not view.live else None,
+            timeout_seconds=timeout_seconds,
+            monitor=monitor,
+        )
+        elapsed = monotonic() - stage_started
+        result.setdefault("stage", stage)
+        result.setdefault("elapsed_seconds", round(elapsed, 3))
+        detail = None
+        if monitor is not None:
+            try:
+                summary = monitor.summary()
+                detail = monitor.done_detail()
+            except Exception:  # noqa: BLE001 - progress never fails a deployment
+                summary = None
+            if summary is not None:
+                result["progress"] = summary
+        try:
+            state["results"].append(result)
+        finally:
+            # List append is atomic. Clear the active marker even if Ctrl-C
+            # lands immediately after it, so the receipt cannot repeat the
+            # completed command as a second interrupted command.
+            state.update(current_command=[], current_log=None)
+        if result.get("progress_error"):
+            progress.disable()
+        if progress is not None and not dry_run:
+            status = "interrupted" if result.get("interrupted") else (
+                "done" if result["returncode"] == 0 else "fail"
+            )
+            progress.write(
+                f"[{status}] {stage} \u2014 {deploy_progress.short_duration(elapsed)}"
+                + (f", {detail}" if detail and status == "done" else "")
+                + "\n"
+            )
+            if status == "fail":
+                reason = result.get("stderr", "").strip().splitlines()
+                progress.write(
+                    f"  exit={result['returncode']} command={shlex.join(command)}"
+                    + (f"; log={result['log']}" if result.get("log") else "")
+                    + (f"; detail={reason[-1]}" if reason else "")
+                    + "\n"
+                )
+            progress.flush()
+        state.update(current_stage=None, current_command=[], current_log=None)
+        return result
+
+    return run_stage
+
+
+def _cross_build_command(
+    workspace: Path, cross_output: Path, *, parallel_workers: int | None = None
+) -> list[str]:
+    """The ARM64 cross-build of ``iii deploy dev --build`` and ``iii deploy build``."""
+
+    command = [
+        str(workspace / "scripts" / "build" / "cross_compile_arm64.sh"),
+        "--workspace",
+        str(workspace),
+        "--output-dir",
+        str(cross_output),
+    ]
+    if parallel_workers is not None:
+        command.extend(("--parallel-workers", str(parallel_workers)))
+    return command
+
+
+def _cross_build(
+    run_stage: Any,
+    *,
+    environment: Mapping[str, str],
+    workspace: Path,
+    cross_output: Path,
+    results: list[dict[str, Any]],
+    dry_run: bool,
+    parallel_workers: int | None = None,
+) -> bool:
+    """Cross-build the Pi's ARM64 runtime and Micro XRCE-DDS agent on this computer.
+
+    The one build path of ``iii deploy dev --build`` and ``iii deploy build``:
+    the same script, builder image, resource caps, output and ccache
+    directories, and live progress. True when the install tree is ready; a
+    failure is the last entry of ``results``.
+    """
+
+    cross_install = cross_output / "install"
+    command = _cross_build_command(
+        workspace, cross_output, parallel_workers=parallel_workers
+    )
+    receipt_root = _receipt_root(environment, workspace)
+
+    def cross_build_monitor(view: Any, log_path: Path) -> Any:
+        return deploy_progress.CrossBuildMonitor(
+            view,
+            "cross-build",
+            log_path,
+            0,
+            colcon_log_root=cross_output / "log",
+            timings_path=receipt_root / deploy_progress.TIMINGS_FILENAME,
+        )
+
+    run_stage(command, "cross-build", monitor_factory=cross_build_monitor)
+    if results[-1]["returncode"] not in {0, None}:
+        return False
+    if not dry_run and not (cross_install / "setup.bash").is_file():
+        results.append({
+            "command": command,
+            "returncode": 31,
+            "stdout": "",
+            "stderr": f"cross-build output is missing {cross_install / 'setup.bash'}",
+            "stage": "cross-build output validation",
+        })
+        return False
+    return True
+
+
 def deploy(args: argparse.Namespace) -> CommandResult:
     state: dict[str, Any] = {"results": []}
     setattr(args, "_iii_deploy_state", state)
@@ -650,83 +811,9 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
     view = deploy_progress.LiveView(None if dry_run else progress_stream)
     state.update(started=monotonic(), view=view)
 
-    def run_stage(
-        command: Sequence[str],
-        stage: str,
-        *,
-        timeout_seconds: float | None = None,
-        monitor_factory: Any = None,
-    ) -> dict[str, Any]:
-        log_path = logs / f"command-{time_ns()}.log"
-        state.update(
-            current_stage=stage,
-            current_command=list(command),
-            current_log=str(log_path),
-        )
-        if progress is not None and not dry_run:
-            progress.write(f"[start] {stage} log={log_path}\n")
-            progress.flush()
-        monitor = None
-        if not dry_run:
-            view.enabled = view.enabled and progress.enabled
-            monitor = (
-                monitor_factory(view, log_path)
-                if monitor_factory is not None
-                else deploy_progress.StageMonitor(view, _STAGE_ACTIVITY.get(stage, stage))
-            )
-        stage_started = monotonic()
-        result = _run(
-            command,
-            dry_run=dry_run,
-            stage=stage,
-            log_root=logs,
-            log_path=log_path,
-            # A terminal shows the live line instead of the plain heartbeat.
-            progress=progress.raw_stream if not dry_run and not view.live else None,
-            timeout_seconds=timeout_seconds,
-            monitor=monitor,
-        )
-        elapsed = monotonic() - stage_started
-        result.setdefault("stage", stage)
-        result.setdefault("elapsed_seconds", round(elapsed, 3))
-        detail = None
-        if monitor is not None:
-            try:
-                summary = monitor.summary()
-                detail = monitor.done_detail()
-            except Exception:  # noqa: BLE001 - progress never fails a deployment
-                summary = None
-            if summary is not None:
-                result["progress"] = summary
-        try:
-            state["results"].append(result)
-        finally:
-            # List append is atomic. Clear the active marker even if Ctrl-C
-            # lands immediately after it, so the receipt cannot repeat the
-            # completed command as a second interrupted command.
-            state.update(current_command=[], current_log=None)
-        if result.get("progress_error"):
-            progress.disable()
-        if progress is not None and not dry_run:
-            status = "interrupted" if result.get("interrupted") else (
-                "done" if result["returncode"] == 0 else "fail"
-            )
-            progress.write(
-                f"[{status}] {stage} \u2014 {deploy_progress.short_duration(elapsed)}"
-                + (f", {detail}" if detail and status == "done" else "")
-                + "\n"
-            )
-            if status == "fail":
-                reason = result.get("stderr", "").strip().splitlines()
-                progress.write(
-                    f"  exit={result['returncode']} command={shlex.join(command)}"
-                    + (f"; log={result['log']}" if result.get("log") else "")
-                    + (f"; detail={reason[-1]}" if reason else "")
-                    + "\n"
-                )
-            progress.flush()
-        state.update(current_stage=None, current_command=[], current_log=None)
-        return result
+    run_stage = _stage_runner(
+        state=state, progress=progress, view=view, logs=logs, dry_run=dry_run
+    )
 
     results: list[dict[str, Any]] = state["results"]
     cross_install: Path | None = None
@@ -823,46 +910,14 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         cross_output = _cross_output_dir(environment, workspace)
         cross_install = cross_output / "install"
         state["cross_install"] = cross_install
-        cross_command = [
-            str(workspace / "scripts" / "build" / "cross_compile_arm64.sh"),
-            "--workspace",
-            str(workspace),
-            "--output-dir",
-            str(cross_output),
-        ]
-        receipt_root = _receipt_root(environment, workspace)
-
-        def cross_build_monitor(view: Any, log_path: Path) -> Any:
-            return deploy_progress.CrossBuildMonitor(
-                view,
-                "cross-build",
-                log_path,
-                0,
-                colcon_log_root=cross_output / "log",
-                timings_path=receipt_root / deploy_progress.TIMINGS_FILENAME,
-            )
-
-        run_stage(cross_command, "cross-build", monitor_factory=cross_build_monitor)
-        if results[-1]["returncode"] not in {0, None}:
-            return _result(
-                args,
-                workspace,
-                target,
-                remote_workspace,
-                sources,
-                dry_run,
-                results,
-                cross_install=cross_install,
-            )
-        if not dry_run and not (cross_install / "setup.bash").is_file():
-            validation_failure = {
-                "command": cross_command,
-                "returncode": 31,
-                "stdout": "",
-                "stderr": f"cross-build output is missing {cross_install / 'setup.bash'}",
-                "stage": "cross-build output validation",
-            }
-            results.append(validation_failure)
+        if not _cross_build(
+            run_stage,
+            environment=environment,
+            workspace=workspace,
+            cross_output=cross_output,
+            results=results,
+            dry_run=dry_run,
+        ):
             return _result(
                 args,
                 workspace,
@@ -1098,6 +1153,175 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
     )
 
 
+def build(args: argparse.Namespace) -> CommandResult:
+    """Cross-build the Pi's ARM64 runtime on this computer without deploying it.
+
+    The same cross-build as ``iii deploy dev --build`` (``_cross_build``), into
+    the same local output and cache: no SSH, no rsync, no Pi contact, no
+    restart and so no vehicle gate. A later ``iii deploy dev --build`` finds
+    the packages up to date and only synchronizes.
+    """
+
+    environment = getattr(args, "_iii_environment", os.environ)
+    try:
+        workspace = _workspace()
+    except ValueError as exc:
+        return CommandResult(
+            command="iii deploy build",
+            outcome=Outcome.USAGE_ERROR,
+            summary="The ARM64 cross-build needs the III workspace.",
+            code="III_DEVELOPER_BUILD_USAGE_ERROR",
+            findings=(Finding("III_DEVELOPER_BUILD_USAGE_ERROR", str(exc), field="cwd"),),
+            next_actions=(
+                NextAction(("iii", "deploy", "build", "--help"), "Inspect the build options."),
+            ),
+        )
+    cross_output = _cross_output_dir(environment, workspace)
+    progress_stream = getattr(args, "_iii_progress_stream", None)
+    progress = _Progress(progress_stream)
+    progress.write(
+        f"deploy build: workspace={workspace} output={cross_output} "
+        "plan=ARM64 cross-build on this computer (nothing is sent to the Pi)\n"
+    )
+    view = deploy_progress.LiveView(progress_stream)
+    state: dict[str, Any] = {"results": [], "started": monotonic(), "view": view}
+    run_stage = _stage_runner(
+        state=state,
+        progress=progress,
+        view=view,
+        logs=_receipt_root(environment, workspace) / "logs",
+        dry_run=False,
+    )
+    try:
+        _cross_build(
+            run_stage,
+            environment=environment,
+            workspace=workspace,
+            cross_output=cross_output,
+            results=state["results"],
+            dry_run=False,
+            parallel_workers=getattr(args, "parallel_workers", None),
+        )
+    except KeyboardInterrupt:
+        results = state["results"]
+        if not results or not results[-1].get("interrupted"):
+            stage = state.get("current_stage") or "cross-build"
+            results.append({
+                "command": state.get("current_command") or [],
+                "returncode": 130,
+                "stdout": "",
+                "stderr": f"interrupted during {stage}",
+                "log": state.get("current_log"),
+                "interrupted": True,
+                "stage": stage,
+            })
+    return _build_result(state, workspace, cross_output)
+
+
+def _build_result(
+    state: Mapping[str, Any], workspace: Path, cross_output: Path
+) -> CommandResult:
+    results: Sequence[Mapping[str, Any]] = state["results"]
+    failed = next(
+        (entry for entry in results if entry.get("interrupted")),
+        next((entry for entry in results if entry["returncode"] not in {0, None}), None),
+    )
+    interrupted = bool(failed and failed.get("interrupted"))
+    totals = _totals(state, results)
+    seconds = totals.get("seconds")
+    took = deploy_progress.short_duration(seconds) if seconds is not None else "an unknown time"
+    cross = next((entry for entry in results if entry.get("stage") == "cross-build"), {})
+    progress = cross.get("progress") if isinstance(cross.get("progress"), Mapping) else {}
+    log = cross.get("log")
+    install = cross_output / "install"
+    payload = {
+        "workspace": str(workspace),
+        "cross_output": str(cross_output),
+        "cross_install": str(install),
+        "log": log,
+        "commands": list(results),
+        "totals": totals,
+    }
+    lines: list[str] = []
+    if failed is None:
+        tally = _package_tally(totals.get("cross_build"))
+        rebuilt = progress.get("packages_rebuilt")
+        lines.append(
+            f"Packages: {tally}" + (f" (rebuilt: {', '.join(rebuilt)})" if rebuilt else "")
+            if tally
+            else "Packages: rebuilt or up to date was not reported; see the log."
+        )
+        agent = progress.get("agent_rebuilt")
+        if agent is not None:
+            lines.append(f"Micro XRCE-DDS agent: {'rebuilt' if agent else 'up to date'}")
+        lines.append(f"Install tree: {install}")
+        if log:
+            lines.append(f"Log: {log}")
+        payload["display"] = "\n".join(lines)
+        return CommandResult(
+            command="iii deploy build",
+            outcome=Outcome.SUCCESS,
+            summary=(
+                f"ARM64 runtime cross-built on this computer in {took}"
+                + (f": {tally}" if tally else "")
+                + ". Nothing was sent to the Pi."
+            ),
+            code="III_DEVELOPER_BUILD_COMPLETED",
+            evidence=(log,) if log else (),
+            payload_schema="iii.developer-build/v1",
+            payload=payload,
+            next_actions=(
+                NextAction(
+                    ("iii", "deploy", "dev", "--host", "iii.local", "--build"),
+                    "Synchronize this build to the Pi (give another Pi with --host); "
+                    "its cross-build finds the packages up to date and only the sync runs.",
+                    mutating=True,
+                ),
+            ),
+        )
+
+    code = "III_DEVELOPER_BUILD_INTERRUPTED" if interrupted else "III_DEVELOPER_BUILD_FAILED"
+    findings: list[Finding] = []
+    log_dir = progress.get("log_dir")
+    for package in progress.get("packages_failed") or ():
+        package_log = (
+            Path(log_dir) / package / "stdout_stderr.log"
+            if log_dir
+            else cross_output / "log" / "latest_build" / package / "stdout_stderr.log"
+        )
+        findings.append(Finding(code, f"package {package} failed; log: {package_log}"))
+    detail = " ".join(str(failed.get("stderr", "")).strip().splitlines()[-1:])
+    status = "was interrupted" if interrupted else f"exited {failed['returncode']}"
+    findings.append(
+        Finding(
+            code,
+            f"{failed.get('stage') or 'cross-build'} {status}: {shlex.join(failed['command'])}"
+            + (f"; log: {failed['log']}" if failed.get("log") else "")
+            + (f"; detail: {detail}" if detail else ""),
+        )
+    )
+    return CommandResult(
+        command="iii deploy build",
+        outcome=Outcome.INTERRUPTED if interrupted else Outcome.FAILED,
+        summary=(
+            f"The ARM64 cross-build {'was interrupted' if interrupted else 'failed'} "
+            f"after {took}. Nothing was sent to the Pi."
+        ),
+        code=code,
+        findings=tuple(findings),
+        evidence=(failed["log"],) if failed.get("log") else (),
+        payload_schema="iii.developer-build/v1",
+        payload=payload,
+        next_actions=(
+            NextAction(
+                ("iii", "deploy", "build"),
+                "Cross-build again"
+                + (" after fixing the failed packages." if progress.get("packages_failed") else "."),
+            ),
+        ),
+    )
+
+
 def status(args: argparse.Namespace) -> CommandResult:
     """Inspect the ordinary systemd services over the developer SSH account."""
 
@@ -1174,6 +1398,16 @@ def _totals(
     return totals
 
 
+def _package_tally(build: Mapping[str, Any] | None) -> str | None:
+    """"8 of 16 packages rebuilt, 8 up to date" from the cross-build's progress."""
+
+    if not build or build.get("packages_rebuilt") is None:
+        return None
+    rebuilt = len(build["packages_rebuilt"])
+    up_to_date = len(build.get("packages_up_to_date") or ())
+    return f"{rebuilt} of {rebuilt + up_to_date} packages rebuilt, {up_to_date} up to date"
+
+
 def _totals_line(totals: Mapping[str, Any], *, failed: Mapping[str, Any] | None, interrupted: bool) -> str:
     seconds = totals.get("seconds")
     took = deploy_progress.short_duration(seconds) if seconds is not None else "an unknown time"
@@ -1183,13 +1417,11 @@ def _totals_line(totals: Mapping[str, Any], *, failed: Mapping[str, Any] | None,
         verb = "interrupted" if interrupted else "stopped"
         return f"Deployment {verb} after {took}, during {where}."
     parts = []
-    build = totals.get("cross_build")
     if "cross-build" in stages:
         text = f"cross-build {deploy_progress.short_duration(stages['cross-build'])}"
-        if build and build.get("packages_rebuilt") is not None:
-            rebuilt = len(build["packages_rebuilt"])
-            up_to_date = len(build.get("packages_up_to_date") or ())
-            text += f" ({rebuilt} of {rebuilt + up_to_date} packages rebuilt, {up_to_date} up to date)"
+        tally = _package_tally(totals.get("cross_build"))
+        if tally:
+            text += f" ({tally})"
         parts.append(text)
     synced = totals.get("synced")
     if synced:

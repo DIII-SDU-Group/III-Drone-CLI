@@ -393,7 +393,9 @@ def _configuration_failure(
 ) -> CommandResult | None:
     if not spec.path or spec.path[0] not in {"system", "build", "deploy", "config"}:
         return None
-    if spec.direct_mutation:
+    if spec.direct_mutation or spec.path == ("deploy", "build"):
+        # Direct deployment and its cross-build alone run on this computer
+        # with its own tools; they need no runtime environment profile.
         return None
     configuration = environment.get("CLI_CONFIGURATION")
     if configuration in SUPPORTED_CONFIGURATIONS:

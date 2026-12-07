@@ -87,6 +87,33 @@ colcon logs). Command output is kept unchanged in the deployment receipt's
 adjacent `logs/` directory; failures show the command, log path, and a short
 diagnostic tail.
 
+`iii deploy build` runs that cross-build alone, without deploying: the same
+`scripts/build/cross_compile_arm64.sh`, builder image, CPU and memory caps,
+output (`.cache/iii/arm64-cross`, or `III_CROSS_OUTPUT_DIR`) and ccache, with
+the same live progress, including the Micro XRCE-DDS agent. It changes only
+that local cache: no SSH, rsync, Pi contact, restart or vehicle gate, and it
+needs no environment profile. `--parallel-workers N` is passed to the script
+(default `III_CROSS_PARALLEL_WORKERS` or 2). The result names the packages
+rebuilt and up to date and the time taken, and its `Next:` is
+`iii deploy dev --host iii.local --build`, whose cross-build then finds the
+packages up to date and only synchronizes. A failure lists each failed
+package with its colcon log and the cross-build log:
+
+```text
+ARM64 runtime cross-built on this computer in 7 min 20 s: 8 of 16 packages rebuilt, 8 up to date. Nothing was sent to the Pi.
+
+Packages: 8 of 16 packages rebuilt, 8 up to date (rebuilt: iii_drone_core, …)
+Micro XRCE-DDS agent: up to date
+Install tree: /home/ffn/Workspace/III-Drone-ros2-ws/.cache/iii/arm64-cross/install
+Log: /home/ffn/.local/state/iii/developer-deployments/logs/command-….log
+
+Next:
+  iii deploy dev --host iii.local --build (changes the system)
+      Synchronize this build to the Pi (give another Pi with --host); its cross-build finds the packages up to date and only the sync runs.
+
+Result: OK — iii deploy build
+```
+
 `iii host image write --image <image> --device /dev/<device>` writes a supplied
 Pi image directly. It has no image signing or staging protocol.
 

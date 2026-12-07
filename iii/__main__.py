@@ -60,6 +60,7 @@ ROUTED_PROGRESS_COMMANDS = {
 # Commands that stream their progress to the terminal while they run.
 PROGRESS_STREAM_COMMANDS = {
     ("deploy", "dev"),
+    ("deploy", "build"),
     ("deploy", "missions"),
     ("host", "provision"),
     ("host", "image", "write"),
