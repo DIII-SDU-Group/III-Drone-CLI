@@ -192,7 +192,7 @@ def test_a_value_both_aircraft_baselines_share_is_adopted_into_both(workspace):
     assert set(changes) == set(NEW_MOTORS)
     # Same value in both before adoption: both files.
     assert changes["MPC_THR_HOVER"]["write"] == {"real": "0.62", "opti_track": "0.62"}
-    assert changes["MPC_THR_HOVER"]["baseline"] == "0.80"
+    assert changes["MPC_THR_HOVER"]["baseline"] == "0.45"
     assert changes["PWM_MAIN_MAX1"]["write"] == {"real": "1950", "opti_track": "1950"}
     # Different by design (5.0 outdoors, 1.5 in the cage): the named profile only.
     assert changes["MPC_XY_VEL_MAX"]["write"] == {"real": "4.0"}
@@ -357,7 +357,7 @@ def test_dry_run_then_confirm_through_the_pi(monkeypatch, workspace, capsys):
     code, out, _ = _iii(*ADOPT, "--dry-run", "--operation-id", "iii-adopt-test")
     shown = capsys.readouterr().err
     assert code == 0
-    assert "MPC_THR_HOVER:  0.80 → 0.62  (also opti_track)" in shown
+    assert "MPC_THR_HOVER:  0.45 → 0.62  (also opti_track)" in shown
     assert "PWM_MAIN_MAX1:  1980 → 1950  (also opti_track)" in shown
     assert "MPC_XY_VEL_MAX: 5.0 → 4.0\n" in shown
     assert "Nothing is written to the flight controller." in shown
@@ -378,7 +378,7 @@ def test_dry_run_then_confirm_through_the_pi(monkeypatch, workspace, capsys):
         ("1\t1\tPWM_MAIN_MAX3\t1980\t6", "1\t1\tPWM_MAIN_MAX3\t1950\t6"),
         ("1\t1\tPWM_MAIN_MAX4\t1980\t6", "1\t1\tPWM_MAIN_MAX4\t1950\t6"),
         ("1\t1\tMPC_XY_VEL_MAX\t5.0\t9", "1\t1\tMPC_XY_VEL_MAX\t4.0\t9"),
-        ("1\t1\tMPC_THR_HOVER\t0.80\t9", "1\t1\tMPC_THR_HOVER\t0.62\t9"),
+        ("1\t1\tMPC_THR_HOVER\t0.45\t9", "1\t1\tMPC_THR_HOVER\t0.62\t9"),
     ]
     assert [new.split("\t")[2:4] for _, new in _changed_lines(before["opti_track"], after["opti_track"])] == [
         ["PWM_MAIN_MAX1", "1950"], ["PWM_MAIN_MAX2", "1950"], ["PWM_MAIN_MAX3", "1950"],

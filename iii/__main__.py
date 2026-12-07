@@ -88,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     system.initialize(parser_system)
 
     parser_config = subparsers.add_parser(
-        "config", help="Launches configuration manager"
+        "config", help="Inspect, compare and adopt the runtime's configuration parameters"
     )
     config_commands = parser_config.add_subparsers(dest="config_command")
     parser_config_sim = config_commands.add_parser(
@@ -99,6 +99,10 @@ def build_parser() -> argparse.ArgumentParser:
         "sync", help="compare or set a profile's living parameters to the tracked default"
     )
     import_module("iii.config_sync").initialize(parser_config_sync)
+    # Read-only status, diff, get, history and snapshot list/pull, and adopt
+    # (writes this checkout's tracked default only).
+    import_module("iii.config_inspect").initialize(config_commands)
+    import_module("iii.config_adopt").initialize(config_commands)
 
     parser_opti_track = subparsers.add_parser(
         "opti-track", help="OptiTrack lab tools (opti_track profile)"

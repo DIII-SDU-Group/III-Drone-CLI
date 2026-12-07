@@ -22,7 +22,17 @@ TARGET_PROFILES = {target: target for target in TARGETS}
 ALLOWED_TARGETS = {"dev": {"sim", "hil"}, "deploy": {"real", "opti_track"}}
 # payload: the gripper commands run on the runtime host, beside its ROS graph.
 RUNTIME_PATHS = {"system", "mission", "api", "flight-data", "viz", "payload", "overview"}
-CONFIG_RUNTIME_PATHS = {("config", "sim"), ("config", "sync")}
+# `iii config` commands that run here and read the runtime host through its
+# Runtime API (--host, --runtime-target); adopt writes this checkout only.
+CONFIG_API_PATHS = {
+    ("config", "status"),
+    ("config", "diff"),
+    ("config", "get"),
+    ("config", "history"),
+    ("config", "snapshot"),
+    ("config", "adopt"),
+}
+CONFIG_RUNTIME_PATHS = {("config", "sim"), ("config", "sync"), *CONFIG_API_PATHS}
 CLI_TREE_RELATIVE = "tools/III-Drone-CLI"
 REMOTE_WORKSPACE = "/home/iii/ws"
 REMOTE_CLI = f"{REMOTE_WORKSPACE}/{CLI_TREE_RELATIVE}/bin/iii"
@@ -210,6 +220,7 @@ LOCAL_RUNTIME_PATHS = {
     # reads the runtime host only to reach it (--host) for discovery.
     ("viz", "open"),
     ("viz", "play"),
+    *CONFIG_API_PATHS,
 }
 
 

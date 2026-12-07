@@ -535,7 +535,10 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "living default set and selects it, after saving the set it replaces as a "
         "snapshot. Run from the III workspace; from a ground computer the command "
         "runs on the Pi with this checkout's tracked default. The system must be "
-        "shut down to write. --dry-run only shows the difference."
+        "shut down to write. --dry-run only shows the difference. iii config diff lists "
+        "the differences (also against a snapshot or the other profile) without a plan, and "
+        "iii config adopt goes the other way: it takes the Pi's values into this checkout's "
+        "tracked default."
     )
     parser.add_argument("--profile", choices=PROFILES, help="runtime profile (default: the host's)")
     parser.add_argument("--mode", choices=MODES, default="keep")

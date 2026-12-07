@@ -15,6 +15,7 @@ import tempfile
 from typing import Any, Callable, Iterator, Mapping, Sequence, TextIO
 
 from . import host_resolution
+from .runtime_routing import CONFIG_API_PATHS
 from .operation import (
     OperationConflict,
     OperationError,
@@ -396,6 +397,10 @@ def _configuration_failure(
     if spec.direct_mutation or spec.path == ("deploy", "build"):
         # Direct deployment and its cross-build alone run on this computer
         # with its own tools; they need no runtime environment profile.
+        return None
+    if tuple(spec.path[:2]) in CONFIG_API_PATHS:
+        # They read the runtime host through its Runtime API (adopt writes
+        # this checkout only), as iii flight-data does.
         return None
     configuration = environment.get("CLI_CONFIGURATION")
     if configuration in SUPPORTED_CONFIGURATIONS:

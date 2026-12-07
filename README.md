@@ -114,6 +114,29 @@ Next:
 Result: OK — iii deploy build
 ```
 
+## Configuration parameters
+
+`iii config status|diff|get|history|snapshot list|snapshot pull` read a
+profile's parameters on the runtime host through its Runtime API (`--host`,
+`--runtime-target`, else the local API) and write nothing there; `snapshot
+pull` creates new files under `config-snapshots/<profile>/` and never replaces
+one. `iii config adopt` goes the other way from `iii config sync`: it takes
+values from the Pi's live set, a snapshot on it or a pulled file into this
+checkout's tracked default, in place, regenerates the Configuration package
+manifest's hashes and checks them with the package's own contract check. It
+writes nothing to the Pi and commits nothing:
+
+```bash
+iii config status --profile opti_track --host iii.local
+iii config diff --profile opti_track --host iii.local --node /opti_track/pose_relay
+iii config adopt --profile opti_track --host iii.local \
+  --parameter '/opti_track/pose_relay/body_alignment_*' --dry-run
+```
+
+The workspace's `docs/configuration-system.md` (section 7.2) describes the
+sources, the shared `real`/`opti_track` and `sim`/`hil` defaults and the adopt
+flow.
+
 `iii host image write --image <image> --device /dev/<device>` writes a supplied
 Pi image directly. It has no image signing or staging protocol.
 

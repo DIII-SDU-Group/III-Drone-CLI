@@ -163,6 +163,36 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/configuration/state")
 
+    def configuration_snapshots(self) -> dict[str, Any]:
+        """The running profile's parameter sets (``{"snapshots": [SnapshotSummary]}``)."""
+
+        return self._request("GET", "/configuration/snapshots")
+
+    def configuration_snapshot_download(self, snapshot_id: str) -> dict[str, Any]:
+        """One of the running profile's sets; the runtime checks its SHA-256. Read-only."""
+
+        return self._request(
+            "GET", f"/configuration/snapshots/{quote(snapshot_id, safe='/')}/download"
+        )
+
+    def configuration_living_set(
+        self, runtime_profile: str | None = None, reference: str | None = None
+    ) -> dict[str, Any]:
+        """A profile's living set from the runtime host's disk (``ConfigurationLivingSet``).
+
+        Any profile, also while the system is stopped; read-only.
+        """
+
+        query = urlencode(
+            {
+                **({"runtime_profile": runtime_profile} if runtime_profile else {}),
+                **({"reference": reference} if reference else {}),
+            }
+        )
+        return self._request(
+            "GET", "/cli/configuration/living-set" + (f"?{query}" if query else "")
+        )
+
     def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
