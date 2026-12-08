@@ -91,16 +91,27 @@ class RuntimeApiClient:
 
         return self._request("GET", "/cli/flight-data/status")
 
-    def flight_data_px4_download(self, flights: list[str]) -> dict[str, Any]:
+    def flight_data_px4_download(
+        self, flights: list[str], *, px4_logs: list[dict[str, Any]] | None = None, list_logs: bool = False,
+    ) -> dict[str, Any]:
         """Ask the system daemon to download these flights' PX4 logs still on PX4.
 
-        The daemon's answer as-is: ``{"ok": true, "result": {"request": ...}}``
-        or ``{"ok": false, "code", "error"}`` (refused unless the aircraft is
-        disarmed and landed). ``flight_data_status()['px4_log']['request']``
-        follows the download.
+        ``px4_logs`` also names PX4 logs, also of no flight (selectors:
+        ``{"kind": "latest" | "latest_flown"}``, ``{"kind": "id", "id": n}``,
+        ``{"kind": "time", "time": ISO, "tolerance_seconds": s}``);
+        ``list_logs`` only lists PX4's logs (``request['listed']``). The
+        daemon's answer as-is: ``{"ok": true, "result": {"request": ...}}`` or
+        ``{"ok": false, "code", "error"}`` (refused unless the aircraft is
+        disarmed and landed, and for a download unless III's PX4 arming check
+        runs). ``flight_data_status()['px4_log']['request']`` follows it.
         """
 
-        return self._request("POST", "/cli/flight-data/px4-download", {"flights": list(flights)})
+        body: dict[str, Any] = {"flights": list(flights)}
+        if px4_logs:
+            body["px4_logs"] = list(px4_logs)
+        if list_logs:
+            body["list"] = True
+        return self._request("POST", "/cli/flight-data/px4-download", body)
 
     def px4_parameter_baseline(self) -> dict[str, Any]:
         """Compare the flight controller's parameters with the profile's baseline."""

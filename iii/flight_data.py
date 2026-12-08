@@ -199,16 +199,18 @@ _PROGRESS = re.compile(r"^\s*([\d,]+)\s+(\d+)%\s+(\S+)\s+(\d+:\d+:\d+)")
 
 
 def rsync(ssh_target: str, remote_path: str, target: Path, on_bytes: Callable[[int], None],
-          ssh_options: Sequence[str] = SSH_OPTIONS) -> None:
+          ssh_options: Sequence[str] = SSH_OPTIONS, extra_args: Sequence[str] = ()) -> None:
     """Copy ``remote_path`` (a directory when it ends in '/') to ``target``, in place.
 
     Files still being written on the host (``*.part``) and the host's pulled
-    marker (``.pulled.json``) are left out.
+    marker (``.pulled.json``) are left out. ``extra_args`` go to rsync (e.g.
+    ``--ignore-existing``: never touch a file already here).
     """
     target.mkdir(parents=True, exist_ok=True)
     command = [
         "rsync", "-a", "--partial", "--info=progress2", "--no-inc-recursive", "--exclude=*.part",
-        "--exclude=*.part.cancelled", "--exclude=.pulled.json*", "-e", shlex.join(["ssh", *ssh_options]), f"{ssh_target}:{remote_path}",
+        "--exclude=*.part.cancelled", "--exclude=.pulled.json*", *extra_args, "-e", shlex.join(["ssh", *ssh_options]),
+        f"{ssh_target}:{remote_path}",
         str(target) + "/",
     ]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

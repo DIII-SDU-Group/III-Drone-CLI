@@ -114,6 +114,38 @@ Next:
 Result: OK — iii deploy build
 ```
 
+## Flight data
+
+`iii flight-data status|list|info|pull|px4-logs|clear` reads the flights the
+system daemon records on the runtime host (one per flight: rosbag, III logs,
+PX4 logs) and copies them to `flight-data/<profile>/` here. `pull` first has
+the daemon download the selected flights' PX4 logs still on PX4's SD card,
+refused unless the aircraft is disarmed and landed and III's PX4 arming check
+refuses arming meanwhile (III booted and started). The workspace's
+`docs/flight-data.md` is the reference.
+
+A PX4 log of a pilot-only flight (flown while III was not booted) belongs to
+no flight and is pulled only by name:
+
+```bash
+iii --runtime-target real --host iii.local flight-data px4-logs
+iii --runtime-target real --host iii.local flight-data pull --px4-log latest-flown
+iii --runtime-target real --host iii.local flight-data pull --px4-log 12 --px4-log 2026-12-04T14:06:04Z
+```
+
+`px4-logs` lists PX4's logs (id, close time, size, the flight each ends in or
+`no flight`, on the host, here) without downloading anything. `--px4-log`
+(repeatable) takes `latest`, `latest-flown` (the newest log holding a flight:
+the daemon walks back, downloading one candidate at a time, at most 5), a log
+id, or a UTC time (the log closed nearest it within `--px4-log-tolerance`,
+default 60 s; refused when ambiguous). A log of no flight lands in
+`flight-data/<profile>/px4-only/<UTC close time>Z.ulg` on the host and here; a
+file already here is compared by checksum and never overwritten, and each
+copied log is noted as pulled on the host so its retention may delete it.
+Alone, `--px4-log` pulls only the logs named; with `--latest`, `--name`,
+`--all` or `--since` the flights too. Without III booted and started the pull
+is refused and names `iii system boot` and `iii system start`.
+
 ## Configuration parameters
 
 `iii config status|diff|get|history|snapshot list|snapshot pull` read a

@@ -703,3 +703,307 @@ def test_flight_data_uses_the_last_known_address_of_an_unresolvable_local_name(m
     flight_data.rsync("iii@iii.local", "/x/", tmp_path / "t", lambda n: None, ssh_options=options)
     shell = commands[-1][commands[-1].index("-e") + 1]
     assert "HostName=192.168.10.71" in shell and "HostKeyAlias=iii.local" in shell
+
+
+# -- PX4 logs of no flight: --px4-log and px4-logs ---------------------------------------------
+
+import hashlib  # noqa: E402
+
+LOG_A = b"ULog-a" * 100   # 2026-12-04_14-06-04Z.ulg, fetched by hand earlier
+LOG_B = b"ULog-b" * 300   # 2026-12-04_14-38-54Z.ulg, flown
+LOG_C = b"ULog-c" * 50    # 2026-12-04_14-50-10Z.ulg, on the ground
+
+
+class _NamedApi:
+    """The Runtime API: a request naming PX4 logs (or only listing), and the status that follows it."""
+
+    def __init__(self, reply, states=()):
+        self.requests = []
+        self.reply = reply
+        self.states = list(states)
+
+    def flight_data_px4_download(self, flights, px4_logs=None, list_logs=False):
+        self.requests.append({"flights": list(flights), "px4_logs": px4_logs, "list_logs": list_logs})
+        return self.reply
+
+    def flight_data_status(self):
+        return self.states.pop(0) if len(self.states) > 1 else (self.states[0] if self.states else {})
+
+
+def _px4_only(files, marked=()):
+    return Flight(path="real/px4-only", open=False, files=tuple((n, len(d)) for n, d in files),
+                  size=sum(len(d) for _, d in files), partial=False, marked=tuple(marked))
+
+
+def _done_request(files, request_id="7-1", **extra):
+    return {"px4_log": {"state": "idle", "request": {"id": request_id, "kind": "download", "profile": "real",
+                                                     "state": "done", "done": len(files), "total": len(files),
+                                                     "detail": f"{len(files)} PX4 log(s) pulled", "files": files,
+                                                     **extra}}}
+
+
+def _named_host(monkeypatch, tmp_path, host_files, api, *, hashes=None):
+    """A host whose px4-only folder holds ``host_files`` once the download is done."""
+    reads = [[], [_px4_only(host_files)]]
+    monkeypatch.setattr(fdc, "read_flights", lambda args: (reads.pop(0) if len(reads) > 1 else reads[0], NOW))
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    host = dict(host_files)
+    copied, marks, hashed = [], [], []
+
+    def copy(args, flight, target, on_bytes):
+        target.mkdir(parents=True, exist_ok=True)
+        for name, data in host.items():
+            if not (target / name).exists():  # --ignore-existing
+                (target / name).write_bytes(data)
+                copied.append(name)
+        on_bytes(sum(len(d) for d in host.values()))
+
+    def host_hashes(args, flight, names):
+        hashed.append(list(names))
+        return {name: hashlib.sha256(host[name]).hexdigest() for name in names}
+
+    def mark(args, flight, files):
+        marks.append(list(files))
+        return {"marked": [name for name, _ in files], "refused": []}
+
+    monkeypatch.setattr(fdc, "px4_only_copy", copy)
+    monkeypatch.setattr(fdc, "host_hashes", hashes or host_hashes)
+    monkeypatch.setattr(fdc, "mark_px4_only_on_host", mark)
+    monkeypatch.setattr(fdc, "copy_flight", lambda *a: pytest.fail("no flight is copied"))
+    return copied, marks, hashed
+
+
+def test_px4_log_selectors_from_the_command_line(tmp_path):
+    args = _args(tmp_path, px4_log=["latest", "latest-flown", "12", "2026-12-04_14-06-04Z.ulg",
+                                    "2026-12-04 14:06:04", "latest"], px4_log_tolerance=30.0)
+    assert fdc.px4_log_selectors(args) == [
+        {"kind": "latest"}, {"kind": "latest_flown"}, {"kind": "id", "id": 12},
+        {"kind": "time", "time": "2026-12-04T14:06:04Z", "tolerance_seconds": 30.0}]
+    with pytest.raises(ValueError, match="not latest, latest-flown"):
+        fdc.px4_log_selectors(_args(tmp_path, px4_log=["yesterday"]))
+    result = fdc.pull(_args(tmp_path, px4_log=["yesterday"]))
+    assert result.outcome is Outcome.USAGE_ERROR and result.code == "III_FLIGHT_DATA_PX4_LOG_SELECTOR"
+
+
+def test_pull_latest_flown_downloads_into_px4_only_copies_it_and_notes_it_pulled(monkeypatch, tmp_path):
+    files = [
+        {"flight_id": None, "file": "2026-12-04_14-50-10Z.ulg", "size": len(LOG_C), "id": 4, "selector":
+         "latest-flown candidate", "px4_only": True, "state": "pulled", "flown": False,
+         "pulled_as": "2026-12-04_14-50-10Z.ulg"},
+        {"flight_id": None, "file": "2026-12-04_14-38-54Z.ulg", "size": len(LOG_B), "id": 3, "selector":
+         "latest-flown", "px4_only": True, "state": "pulled", "flown": True, "pulled_as": "2026-12-04_14-38-54Z.ulg"},
+    ]
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "7-1", "state": "queued"}}}, [_done_request(files)])
+    host = [("2026-12-04_14-06-04Z.ulg", LOG_A), ("2026-12-04_14-38-54Z.ulg", LOG_B),
+            ("2026-12-04_14-50-10Z.ulg", LOG_C)]
+    copied, marks, hashed = _named_host(monkeypatch, tmp_path, host, api)
+    mirror = tmp_path / "mirror" / "real" / "px4-only"
+    mirror.mkdir(parents=True)
+    (mirror / "2026-12-04_14-06-04Z.ulg").write_bytes(LOG_A)       # fetched by hand: identical
+    (mirror / "2026-12-03_09-00-00Z.ulg").write_bytes(b"older")     # the host no longer has it
+
+    result = fdc.pull(_args(tmp_path, px4_log=["latest-flown"]), sleep=lambda s: None)
+
+    # Only the named log was asked for: no flight, no default selection.
+    assert api.requests == [{"flights": [], "px4_logs": [{"kind": "latest_flown"}], "list_logs": False}]
+    assert sorted(copied) == ["2026-12-04_14-38-54Z.ulg", "2026-12-04_14-50-10Z.ulg"]
+    assert (mirror / "2026-12-04_14-38-54Z.ulg").read_bytes() == LOG_B
+    assert (mirror / "2026-12-03_09-00-00Z.ulg").read_bytes() == b"older"
+    # The one already here was compared by checksum, not copied again; all three are noted.
+    assert hashed == [["2026-12-04_14-06-04Z.ulg"]]
+    assert sorted(marks[0]) == sorted((n, len(d)) for n, d in host)
+    assert result.outcome is Outcome.SUCCESS, result.render_human()
+    human = result.render_human()
+    assert "2026-12-04_14-38-54Z.ulg (id 3, latest-flown: a flight in it) pulled" in human
+    assert "2026-12-04_14-50-10Z.ulg (id 4, latest-flown candidate: no flight in it) pulled" in human
+    assert "2026-12-04_14-06-04Z.ulg" not in human  # untouched: counted, not listed
+    assert "1 more PX4 log of no flight already here" in human
+    assert result.summary.startswith("Pulled 2 PX4 logs of no flight")
+    assert [item["file"] for item in result.payload["px4_logs"]] == [f["file"] for f in files]
+    assert sorted(result.payload["marked_pulled"]) == sorted(f"real/px4-only/{n}" for n, _ in host)
+
+
+def test_a_file_here_that_differs_from_the_hosts_is_kept_and_not_noted(monkeypatch, tmp_path):
+    files = [{"flight_id": None, "file": "2026-12-04_14-06-04Z.ulg", "size": len(LOG_A), "id": 2,
+              "selector": "time 2026-12-04T14:06:04Z", "px4_only": True, "state": "pulled",
+              "pulled_as": "2026-12-04_14-06-04Z.ulg"}]
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "7-1", "state": "queued"}}}, [_done_request(files)])
+    copied, marks, _ = _named_host(monkeypatch, tmp_path, [("2026-12-04_14-06-04Z.ulg", LOG_A)], api)
+    mirror = tmp_path / "mirror" / "real" / "px4-only"
+    mirror.mkdir(parents=True)
+    other = bytes(reversed(LOG_A))
+    (mirror / "2026-12-04_14-06-04Z.ulg").write_bytes(other)  # same size, another log
+
+    result = fdc.pull(_args(tmp_path, px4_log=["2026-12-04T14:06:04Z"]), sleep=lambda s: None)
+
+    assert copied == [] and (mirror / "2026-12-04_14-06-04Z.ulg").read_bytes() == other
+    assert marks == [] or marks == [[]]
+    assert result.outcome is Outcome.WARNING
+    assert "differs from the copy here (same size, different content)" in result.render_human()
+    assert result.payload["px4_only_conflicts"] == [{"path": "real/px4-only", "file": "2026-12-04_14-06-04Z.ulg",
+                                                     "reason": "same size, different content"}]
+
+
+def test_a_log_the_host_noted_as_pulled_is_not_checksummed_again(monkeypatch, tmp_path):
+    api = _NamedApi({"ok": True, "result": {"request": None, "detail": "no PX4 log of these flights is still on PX4"}})
+    flight = _px4_only([("2026-12-04_14-06-04Z.ulg", LOG_A)], marked=[("2026-12-04_14-06-04Z.ulg", len(LOG_A))])
+    monkeypatch.setattr(fdc, "read_flights", lambda args: ([flight], NOW))
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    monkeypatch.setattr(fdc, "host_hashes", lambda *a: pytest.fail("noted as pulled already"))
+    monkeypatch.setattr(fdc, "mark_px4_only_on_host", lambda args, flight, files: {"marked": [], "refused": []})
+    mirror = tmp_path / "mirror" / "real" / "px4-only"
+    mirror.mkdir(parents=True)
+    (mirror / "2026-12-04_14-06-04Z.ulg").write_bytes(LOG_A)
+    assert fdc.local_copy(flight, tmp_path / "mirror") == mirror
+
+    # A plain pull copies whatever px4-only holds (here already): nothing to copy.
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+    assert result.code == "III_FLIGHT_DATA_UP_TO_DATE", result.render_human()
+
+
+def test_without_iii_booted_the_pull_is_refused_with_how_to_proceed(monkeypatch, tmp_path):
+    api = _NamedApi({"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING",
+                     "error": "III's PX4 arming check has not answered PX4 since the system daemon started"})
+    copied, marks, _ = _named_host(monkeypatch, tmp_path, [], api)
+
+    result = fdc.pull(_args(tmp_path, px4_log=["latest"]), sleep=lambda s: None)
+
+    assert result.outcome is Outcome.REJECTED and result.code == "III_FLIGHT_DATA_PX4_DOWNLOAD_NEEDS_III"
+    assert copied == [] and marks == []
+    assert [action.command for action in result.next_actions][:2] == [("iii", "system", "boot"),
+                                                                    ("iii", "system", "start")]
+    assert result.next_actions[2].command == ("iii", "flight-data", "pull", "--px4-log", "latest")
+    # The same when the arming check answered but did not confirm the lock (after the daemon accepted).
+    stopped = {"px4_log": {"state": "idle", "request": {
+        "id": "7-2", "state": "failed", "refused": True, "code": "PX4_LOG_ARMING_CHECK_NOT_CONFIRMED",
+        "detail": "III's PX4 arming check did not confirm within 10 s", "files": []}}}
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "7-2", "state": "queued"}}}, [stopped])
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    result = fdc.pull(_args(tmp_path, px4_log=["latest"]), sleep=lambda s: None)
+    assert result.code == "III_FLIGHT_DATA_PX4_DOWNLOAD_NEEDS_III"
+    assert "did not confirm within 10 s" in result.summary
+
+
+def test_an_ambiguous_or_unknown_log_is_refused_and_points_at_the_listing(monkeypatch, tmp_path):
+    stopped = {"px4_log": {"state": "idle", "request": {
+        "id": "7-3", "state": "failed", "refused": True, "code": "PX4_LOG_SELECTION_FAILED", "files": [],
+        "detail": "--px4-log time 2026-12-04T14:06:20Z is ambiguous: 2 PX4 logs closed within 60 s of it"}}}
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "7-3", "state": "queued"}}}, [stopped])
+    copied, _, _ = _named_host(monkeypatch, tmp_path, [], api)
+    result = fdc.pull(_args(tmp_path, px4_log=["2026-12-04T14:06:20Z"]), sleep=lambda s: None)
+    assert result.outcome is Outcome.REJECTED and result.code == "III_FLIGHT_DATA_PX4_LOG_NOT_FOUND"
+    assert "ambiguous" in result.summary and copied == []
+    assert result.next_actions[0].command == ("iii", "flight-data", "px4-logs")
+
+
+def test_latest_flown_without_a_flight_is_a_warning_in_the_report(monkeypatch, tmp_path):
+    files = [{"flight_id": None, "file": "2026-12-04_14-50-10Z.ulg", "size": len(LOG_C), "id": 4, "selector":
+              "latest-flown candidate", "px4_only": True, "state": "pulled", "flown": False},
+             {"flight_id": None, "file": None, "size": None, "selector": "latest-flown", "state": "failed",
+              "error": "none of the newest 1 closed PX4 log(s) holds a flight"}]
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "7-4", "state": "queued"}}},
+                    [_done_request(files, "7-4", state="failed", error="latest-flown: none")])
+    _named_host(monkeypatch, tmp_path, [("2026-12-04_14-50-10Z.ulg", LOG_C)], api)
+    result = fdc.pull(_args(tmp_path, px4_log=["latest-flown"]), sleep=lambda s: None)
+    assert result.outcome is Outcome.WARNING
+    assert "latest-flown: none of the newest 1 closed PX4 log(s) holds a flight" in result.render_human()
+    assert result.next_actions[0].command == ("iii", "flight-data", "px4-logs")
+
+
+def test_px4_logs_lists_each_logs_flight_host_and_here(monkeypatch, tmp_path):
+    listed = [
+        {"id": 5, "file": "2026-12-08_12-40-00Z.ulg", "size": 1000, "listed": "2026-12-08T12:40:00Z",
+         "closed": False, "flight_id": None, "flight_open": False, "flight_state": None, "on_host": None},
+        {"id": 4, "file": "2026-12-04_14-50-10Z.ulg", "size": len(LOG_C), "listed": "2026-12-04T14:50:10Z",
+         "closed": True, "flight_id": None, "flight_open": False, "flight_state": None, "on_host": None},
+        {"id": 3, "file": "2026-12-04_14-38-54Z.ulg", "size": len(LOG_B), "listed": "2026-12-04T14:38:54Z",
+         "closed": True, "flight_id": None, "flight_open": False, "flight_state": None,
+         "on_host": "px4-only/2026-12-04_14-38-54Z.ulg"},
+        {"id": 2, "file": "2026-12-04_14-06-04Z.ulg", "size": len(LOG_A), "listed": "2026-12-04T14:06:04Z",
+         "closed": True, "flight_id": None, "flight_open": False, "flight_state": None, "on_host": None},
+        {"id": 1, "file": "2026-12-04_10-20-00Z.ulg", "size": 7000, "listed": "2026-12-04T10:20:00Z",
+         "closed": True, "flight_id": "2026-12-04_10-00-00Z", "flight_open": False, "flight_state": "on_px4",
+         "on_host": None},
+    ]
+    done = {"px4_log": {"state": "idle", "blocking": False, "request": {
+        "id": "8-1", "kind": "list", "profile": "real", "state": "done", "detail": "5 PX4 log(s) listed",
+        "listed": listed}}}
+    api = _NamedApi({"ok": True, "result": {"request": {"id": "8-1", "kind": "list", "state": "queued"}}}, [done])
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    mirror = tmp_path / "mirror" / "real" / "px4-only"
+    mirror.mkdir(parents=True)
+    (mirror / "2026-12-04_14-06-04Z.ulg").write_bytes(LOG_A)   # fetched by hand
+    (mirror / "2026-12-04_14-38-54Z.ulg").write_bytes(LOG_B)   # pulled
+
+    result = fdc.px4_logs(_args(tmp_path, limit=20), sleep=lambda s: None)
+
+    assert api.requests == [{"flights": [], "px4_logs": None, "list_logs": True}]
+    assert result.outcome is Outcome.SUCCESS
+    rows = {line.split()[0]: line.split() for line in result.payload["display"].splitlines()[1:6]}
+    assert rows["5"][-3:] == ["being", "written", "no"]
+    assert rows["4"][-4:] == ["no", "flight", "no", "no"]
+    assert rows["3"][-4:] == ["no", "flight", "px4-only", "yes"]
+    assert rows["2"][-4:] == ["no", "flight", "no", "yes"]
+    assert rows["1"][-3:] == ["2026-12-04_10-00-00Z", "no", "no"]
+    assert result.summary == "PX4 lists 5 logs (0.0 MB); 3 of no flight, 1 of them not here."
+    assert result.next_actions[0].command == ("iii", "flight-data", "pull", "--px4-log", "4")
+    assert [row["here"] for row in result.payload["logs"]] == [False, False, True, True, False]
+    # Armed: refused like every listing.
+    api = _NamedApi({"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED",
+                     "error": "PX4's logs are listed and downloaded only while the aircraft is disarmed"})
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    result = fdc.px4_logs(_args(tmp_path, limit=20), sleep=lambda s: None)
+    assert result.outcome is Outcome.REJECTED and "only while the aircraft is disarmed" in result.summary
+
+
+def test_the_host_helper_lists_hashes_and_notes_px4_only_logs(tmp_path):
+    pytest.importorskip("yaml")
+    root = tmp_path / "flight-data"
+    only = root / "real" / "px4-only"
+    only.mkdir(parents=True)
+    (only / "2026-12-04_14-06-04Z.ulg").write_bytes(LOG_A)
+    (only / "2026-12-04_14-38-54Z.ulg").write_bytes(LOG_B)
+    (only / "2026-12-04_14-50-10Z.ulg.part").write_bytes(b"x")
+    args = _args(tmp_path, remote=False, dest=str(root))
+    listed = {f.path: f for f in fdc.read_flights(args)[0]}
+    flight = listed["real/px4-only"]
+    assert flight.px4_only and flight.pseudo and flight.partial and not flight.pulled
+    assert dict(flight.files) == {"2026-12-04_14-06-04Z.ulg": len(LOG_A), "2026-12-04_14-38-54Z.ulg": len(LOG_B)}
+    assert fdc.host_hashes(args, flight, ["2026-12-04_14-06-04Z.ulg", "../../etc/passwd"]) == {
+        "2026-12-04_14-06-04Z.ulg": hashlib.sha256(LOG_A).hexdigest()}
+
+    reply = fdc.mark_px4_only_on_host(args, flight, [("2026-12-04_14-06-04Z.ulg", len(LOG_A)),
+                                                     ("2026-12-04_14-38-54Z.ulg", 1)])
+    assert reply == {"marked": ["2026-12-04_14-06-04Z.ulg"],
+                     "refused": [["2026-12-04_14-38-54Z.ulg", "it changed on the host since the copy here"]]}
+    reply = fdc.mark_px4_only_on_host(args, flight, [("2026-12-04_14-38-54Z.ulg", len(LOG_B))])
+    assert reply["marked"] == ["2026-12-04_14-38-54Z.ulg"]
+    marker = json.loads((only / ".pulled.json").read_text())
+    assert marker["files"] == [["2026-12-04_14-06-04Z.ulg", len(LOG_A)], ["2026-12-04_14-38-54Z.ulg", len(LOG_B)]]
+    flight = {f.path: f for f in fdc.read_flights(args)[0]}["real/px4-only"]
+    assert flight.pulled and set(flight.marked) == set(flight.files)
+    assert ".pulled.json" not in dict(flight.files)
+
+    # The daemon's retention reads the same note, one log at a time.
+    retention = pytest.importorskip("iii_drone_supervision.flight_data.retention")
+    assert retention.px4_only_log_pulled(root / "real", only / "2026-12-04_14-06-04Z.ulg")
+    (only / "2026-12-04_14-06-04Z.ulg").write_bytes(LOG_A + b"more")  # changed since
+    assert not retention.px4_only_log_pulled(root / "real", only / "2026-12-04_14-06-04Z.ulg")
+    assert retention.px4_only_log_pulled(root / "real", only / "2026-12-04_14-38-54Z.ulg")
+    # A new note keeps the other logs' notes but drops the changed one.
+    (only / "2026-12-04_15-00-00Z.ulg").write_bytes(LOG_C)
+    flight = {f.path: f for f in fdc.read_flights(args)[0]}["real/px4-only"]
+    fdc.mark_px4_only_on_host(args, flight, [("2026-12-04_15-00-00Z.ulg", len(LOG_C))])
+    marker = json.loads((only / ".pulled.json").read_text())
+    assert marker["files"] == [["2026-12-04_14-38-54Z.ulg", len(LOG_B)], ["2026-12-04_15-00-00Z.ulg", len(LOG_C)]]
+    assert fdc.mark_px4_only_on_host(args, Flight(path="real/2026-12-04", open=False, files=(), size=0,
+                                                  partial=False), [("x.ulg", 1)])["marked"] == []
+
+
+def test_the_help_names_the_px4_log_options():
+    import argparse as _argparse
+    parser = _argparse.ArgumentParser()
+    fdc.initialize(parser)
+    args = parser.parse_args(["pull", "--px4-log", "latest-flown", "--px4-log", "12"])
+    assert args.px4_log == ["latest-flown", "12"] and args.px4_log_tolerance == 60.0
+    assert parser.parse_args(["px4-logs"]).limit == 20
