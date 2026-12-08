@@ -708,6 +708,29 @@ class RuntimeRoute:
             route_payload["runtime_result"] = remote_result
         command = "iii " + " ".join(_strip_runtime_target(argv))
         where = f"{self.target_host} ({self.target})"
+        if completed.returncode == Outcome.WARNING.exit_code:
+            # The runtime host completed the command with a warning (for
+            # example an experimental mission selected): its own output
+            # carries the warning, so this is not a failure.
+            return CommandResult(
+                command=command,
+                outcome=Outcome.WARNING,
+                summary=f"{command} completed on {where} with a warning.",
+                code="III_RUNTIME_ROUTE_COMPLETED_WITH_WARNING",
+                target=self.target_host,
+                profile=self.target,
+                findings=(
+                    Finding(
+                        "III_RUNTIME_ROUTE_COMPLETED_WITH_WARNING",
+                        f"the command completed on {self.target_host} with a warning"
+                        + ("; its output is shown above" if remote_output else ""),
+                    ),
+                ),
+                payload_schema="iii.runtime-route-result/v1",
+                payload={**route_payload, "display": display},
+                show_summary=not remote_output,
+                terminal_reason="The command completed on the runtime host with a warning.",
+            )
         if completed.returncode:
             if remote_output:
                 message = (

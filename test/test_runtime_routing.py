@@ -564,6 +564,33 @@ def test_routed_human_stdout_and_stderr_reach_caller_streams(monkeypatch, tmp_pa
     assert stderr.value == "runtime diagnostic\n"
 
 
+def test_runtime_warning_exit_is_a_warning_not_a_failure(monkeypatch, tmp_path):
+    # An experimental mission selection completes on the Pi with exit 10
+    # (warning); the ground computer must report it as completed with a
+    # warning, not as III_RUNTIME_ROUTE_FAILED (2026-12-08).
+    _root, environment = _native_install(
+        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+    )
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if len(calls) == 1:
+            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+        return _completed(command, code=10, stdout='{"detail":"selected"}', stderr="")
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    stdout, stderr = _Output(), _Output()
+    assert (
+        main(["system", "status", "--json"], stdout=stdout, stderr=stderr, environment=environment)
+        == 10
+    )
+    result = json.loads(stdout.value)
+    assert result["exit_code"] == 10
+    assert result["code"] == "III_RUNTIME_ROUTE_COMPLETED_WITH_WARNING"
+    assert result["payload"]["exit_status"] == 10
+
+
 def test_child_exit_status_is_retained_under_stable_universal_failure_code(
     monkeypatch, tmp_path
 ):
