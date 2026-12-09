@@ -168,6 +168,9 @@ def test_type_range_and_option_refusals():
     with pytest.raises(config_adopt.AdoptError, match="not one of the manifest's options"):
         config_adopt.coerce("q", "i2c", {"type": "string", "value": "serial", "options": ["serial", "mock"]})
     assert config_adopt.coerce("l", [0, 1.5], {"type": "float_array", "value": []}) == [0.0, 1.5]
+    assert config_adopt.coerce("b", [True, False], {"type": "bool_array", "value": []}) == [True, False]
+    with pytest.raises(config_adopt.AdoptError, match="not of the manifest's type bool_array"):
+        config_adopt.coerce("b", [True, 1], {"type": "bool_array", "value": []})
 
 
 def test_out_of_range_unknown_and_read_only_values_are_refused_before_anything_changes(pi, workspace):

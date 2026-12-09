@@ -133,6 +133,8 @@ def coerce(name: str, value: Any, entry: Mapping[str, Any]) -> Any:
         result = list(value)
     elif kind == "string_array" and isinstance(value, list) and all(isinstance(item, str) for item in value):
         result = list(value)
+    elif kind == "bool_array" and isinstance(value, list) and all(isinstance(item, bool) for item in value):
+        result = list(value)
     else:
         raise AdoptError(f"{name} is {read.shown(value)}, which is not of the manifest's type {kind}")
     if isinstance(result, float) and not math.isfinite(result):
