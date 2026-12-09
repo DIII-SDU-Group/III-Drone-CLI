@@ -843,8 +843,9 @@ def test_ctrl_c_before_receipt_write_retries_atomic_interrupted_receipt(monkeypa
     assert result.code == "III_DEVELOPER_DEPLOY_INTERRUPTED"
     receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
     assert receipt["interrupted_stage"] == "final receipt"
-    # workspace setup, sync, CLI install, deployment stamp, restart, auto-boot wait
-    assert [entry["returncode"] for entry in receipt["commands"][:-1]] == [0, 0, 0, 0, 0, 0]
+    # workspace setup, sync, CLI install, deployment stamp, mission selection
+    # reset, restart, auto-boot wait
+    assert [entry["returncode"] for entry in receipt["commands"][:-1]] == [0, 0, 0, 0, 0, 0, 0]
     assert receipt["commands"][-1]["stage"] == "final receipt"
 
 
@@ -878,7 +879,7 @@ def test_ctrl_c_after_receipt_commit_replaces_success_with_single_interrupted_re
     assert len(list(receipts.glob("developer-deploy-*.json"))) == 1
     receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
     assert receipt["interrupted_stage"] == "final receipt"
-    assert [entry["returncode"] for entry in receipt["commands"]] == [0, 0, 0, 0, 0, 0, 130]
+    assert [entry["returncode"] for entry in receipt["commands"]] == [0, 0, 0, 0, 0, 0, 0, 130]
 
 
 @pytest.mark.parametrize("interrupt_on_append", [1, 2])

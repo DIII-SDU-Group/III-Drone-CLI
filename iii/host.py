@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import gc, gc_pin, host_resolution, runtime_boot, stored_host, vehicle_gate
+from . import gc, gc_pin, host_resolution, mission_selection_reset, runtime_boot, stored_host, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -511,12 +511,15 @@ def _direct_result(
     gate: vehicle_gate.RestartGate | None = None,
     boot: runtime_boot.BootReport | None = None,
     boot_failed: bool = False,
+    mission_selection: Mapping[str, Any] | None = None,
 ) -> CommandResult:
     failed = result["returncode"] not in {0, None}
     preview = dry_run and not failed
     host = target.rsplit("@", 1)[-1] if target else None
     forced = vehicle_gate.forced(gate)
     payload: dict[str, Any] = {"command": dict(result)}
+    if mission_selection is not None:
+        payload["mission_selection_reset"] = dict(mission_selection)
     if gate is not None:
         payload["vehicle_gate"] = gate.as_dict()
     if boot is not None:
@@ -555,6 +558,29 @@ def _direct_result(
             ),
         ),
     )
+
+
+def _reset_mission_selection(
+    args: argparse.Namespace, target: str, *, dry_run: bool
+) -> dict[str, Any]:
+    """Reset the mission selection stored on the Pi to the profile default.
+
+    Provisioning, like ``iii deploy dev``, resets it before the daemon
+    restarts (docs/mission-and-behavior-layer.md, "Mission selection").
+    """
+
+    options = () if dry_run else tuple(host_resolution.ssh_options(args.host))
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *options, target,
+               mission_selection_reset.remote_command()]
+    if dry_run:
+        return {"command": command, "returncode": None, "stdout": "", "stderr": ""}
+    try:
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"command": command, "returncode": 255, "stdout": "",
+                "stderr": f"the mission selection could not be reset: {exc}"}
+    return {"command": command, "returncode": completed.returncode,
+            "stdout": completed.stdout, "stderr": completed.stderr}
 
 
 def _boot_wait(args: argparse.Namespace, target: str) -> tuple[runtime_boot.BootReport | None, bool]:
@@ -682,6 +708,28 @@ def provision(args: argparse.Namespace) -> CommandResult:
             return _run(full_command, dry_run=True)
         return _run_ansible(full_command, environment=environment, stream=stream)
 
+    # Provisioning resets the mission selection stored on the vehicle to the
+    # profile default before Ansible restarts the daemon; without the reset it
+    # does not go on.
+    if stream is not None and not dry_run:
+        stream.write("Resetting the mission selection stored on the Pi to the profile default ...\n")
+        stream.flush()
+    selection_reset = _reset_mission_selection(args, target, dry_run=dry_run)
+    if selection_reset["returncode"] not in {0, None}:
+        return _direct_result(
+            command="iii host provision",
+            target=target,
+            result=selection_reset,
+            success="",
+            failure=(
+                "Developer host provisioning stopped before Ansible: the mission selection stored on "
+                "the Pi could not be reset to the profile default."
+            ),
+            dry_run=dry_run,
+            gate=gate,
+            mission_selection=selection_reset,
+        )
+
     if wifi is None:
         result = run(command)
     elif dry_run or wifi.passphrase is None:
@@ -694,7 +742,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
             result = run([*command, "-e", f"@{variables}"])
     success = (
         f"Developer host provisioning{' (full run)' if full else ''} completed; the system "
-        "daemon and the Runtime API were restarted."
+        "daemon and the Runtime API were restarted and the mission selection was reset to the "
+        "profile default."
     )
     notes: tuple[Finding, ...] = ()
     switch = _deferred_network_switch(args, wifi, result)
@@ -731,6 +780,7 @@ def provision(args: argparse.Namespace) -> CommandResult:
         gate=gate,
         boot=boot,
         boot_failed=boot_failed,
+        mission_selection=selection_reset,
     )
 
 

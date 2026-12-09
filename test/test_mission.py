@@ -290,3 +290,39 @@ def test_abbreviated_routing_options_are_not_forwarded_or_shown():
     assert _strip_host(["--host", "iii.local", "mission", "list"]) == ["mission", "list"]
     assert _strip_host(["--ho=pi", "system", "status", "--hos", "pi"]) == ["system", "status"]
     assert _strip_host(["system", "start", "--confirm"]) == ["system", "start", "--confirm"]
+
+
+def test_status_shows_the_selection_stored_on_the_vehicle_and_its_last_refusal(monkeypatch):
+    specification = {
+        "catalog_id": "inspection-production",
+        "default_catalog_id": "inspection-production",
+        "catalog_ready": True,
+        "selection_source": "fallback",
+        "selection_note": "the stored mission selection field-hover changed since it was selected",
+        "selection_persisted": True,
+        "last_selection_refusal": "mission selection refused: PX4 reports the vehicle armed",
+        "last_selection_refusal_at": "2026-12-09T12:00:00Z",
+    }
+    client = FakeClient({"accepted": True, "result": {"status": {"specification": specification}}})
+    monkeypatch.setattr(mission, "_client", lambda: client)
+    result = mission.status(Namespace())
+    # A fallback needs the operator's attention.
+    assert result.outcome is Outcome.WARNING
+    display = result.payload["display"]
+    assert "Selection: the profile default: the stored selection could not be restored" in display
+    assert "Selection note: the stored mission selection field-hover changed" in display
+    assert "Last refused selection (2026-12-09T12:00:00Z): mission selection refused" in display
+
+    specification.update(selection_source="restored", selection_note=None, last_selection_refusal=None)
+    result = mission.status(Namespace())
+    assert result.outcome is Outcome.SUCCESS
+    assert "restored from the vehicle's store at start" in result.payload["display"]
+
+
+def test_select_default_is_the_documented_reset(monkeypatch):
+    from iii.__main__ import build_parser
+
+    parser = build_parser()
+    arguments = parser.parse_args(["mission", "select", "--default"])
+    assert arguments.default is True and arguments.catalog_id is None
+    assert arguments.func is mission.select

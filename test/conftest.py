@@ -35,6 +35,23 @@ def _pi_boots(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pi_mission_selection_resets(monkeypatch):
+    """Unit tests have no Pi: provisioning's mission selection reset runs nothing.
+
+    test_mission_selection_reset.py restores the real step with SSH mocked.
+    """
+
+    from iii import host
+
+    monkeypatch.setattr(
+        host,
+        "_reset_mission_selection",
+        lambda args, target, *, dry_run: {"command": ["ssh", target, "<mission selection reset>"],
+                                          "returncode": None if dry_run else 0, "stdout": "", "stderr": ""},
+    )
+
+
+@pytest.fixture(autouse=True)
 def _host_names_resolve(monkeypatch, tmp_path):
     """Unit tests have no mDNS: .local names resolve, the record stays private."""
 

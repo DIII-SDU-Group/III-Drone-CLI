@@ -21,7 +21,7 @@ import tempfile
 from time import monotonic, sleep as _sleep, time_ns
 from typing import Any, Mapping, Sequence
 
-from . import deploy_progress, host_resolution, runtime_boot, vehicle_gate
+from . import deploy_progress, host_resolution, mission_selection_reset, runtime_boot, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient
 
@@ -587,6 +587,7 @@ _STAGE_ACTIVITY = {
     "Pi workspace setup": "preparing the Pi workspace",
     "Pi CLI install": "installing the iii CLI on the Pi",
     "deployment stamp": "writing the deployment stamp on the Pi",
+    mission_selection_reset.STAGE: mission_selection_reset.ACTIVITY,
     "restart": "restarting the PX4 link, the system daemon and the Runtime API",
     "boot": "waiting for the system daemon to boot III",
     "parameter sync": "setting the Pi's living parameters to the tracked default",
@@ -1247,6 +1248,15 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             f"no deployment stamp: the installed iii_drone_contracts is too old ({exc}); reinstall the CLI"
         ) + " >&2; exit 32"
     run_stage(_remote_command(target, stamp_command, ssh_options=ssh_options), "deployment stamp")
+
+    # A deployment resets the mission selection stored on the vehicle to the
+    # profile default (docs/mission-and-behavior-layer.md, "Mission
+    # selection"), before the restart: the restarted runtime starts the
+    # default. A failure is reported; the deployment goes on.
+    run_stage(
+        _remote_command(target, mission_selection_reset.remote_command(), ssh_options=ssh_options),
+        mission_selection_reset.STAGE,
+    )
 
     # Every deployment ends with freshly started services, so the Pi never
     # runs a mix of old processes and new files. The PX4 link

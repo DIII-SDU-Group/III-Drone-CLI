@@ -802,7 +802,8 @@ def test_provisioning_without_a_deferred_switch_is_unchanged(monkeypatch, tmp_pa
     assert status == 0, result
     assert result["findings"] == []
     assert result["summary"] == (
-        "Developer host provisioning completed; the system daemon and the Runtime API were restarted."
+        "Developer host provisioning completed; the system daemon and the Runtime API were restarted "
+        "and the mission selection was reset to the profile default."
     )
 
 

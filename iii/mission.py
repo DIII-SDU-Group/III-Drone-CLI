@@ -108,6 +108,7 @@ def status(args: argparse.Namespace) -> CommandResult:
     assert result is not None
     state = result.get("status") if isinstance(result.get("status"), dict) else {}
     specification = state.get("specification") if isinstance(state.get("specification"), dict) else {}
+    selection = _selection_lines(specification)
     display = "\n".join(
         (
             f"Catalog: {specification.get('catalog_id') or 'unavailable'}",
@@ -118,17 +119,44 @@ def status(args: argparse.Namespace) -> CommandResult:
             f"Classification: {specification.get('classification') or 'unknown'}",
             f"Temporary override: {bool(specification.get('temporary_override'))}",
             f"Catalog ready: {bool(specification.get('catalog_ready'))}",
+            *selection,
         )
     )
+    attention = specification.get("selection_source") == "fallback" or specification.get("selection_persisted") is False
     return CommandResult(
         command=command,
-        outcome=Outcome.SUCCESS if specification.get("catalog_ready") else Outcome.WARNING,
+        outcome=Outcome.SUCCESS if specification.get("catalog_ready") and not attention else Outcome.WARNING,
         summary="Mission catalog runtime status returned.",
         code="III_MISSION_CATALOG_STATUS",
         terminal_reason="Nothing was changed.",
         payload_schema="iii.mission-catalog-status/v1",
         payload={"status": state, "display": display},
     )
+
+
+_SELECTION_SOURCES = {
+    "default": "the profile default (nothing stored on the vehicle)",
+    "selected": "selected by an operator; stored on the vehicle",
+    "restored": "restored from the vehicle's store at start",
+    "fallback": "the profile default: the stored selection could not be restored",
+}
+
+
+def _selection_lines(specification: Mapping[str, Any]) -> tuple[str, ...]:
+    """The selection as drone state: where it came from, why it fell back, the last refusal."""
+
+    source = str(specification.get("selection_source") or "unknown")
+    lines = [f"Selection: {_SELECTION_SOURCES.get(source, 'unknown (an older mission executor)')}"]
+    if specification.get("selection_note"):
+        lines.append(f"Selection note: {specification['selection_note']}")
+    if specification.get("selection_persisted") is False:
+        lines.append("Stored: NO - the selection does not survive a restart of the mission executor")
+    if specification.get("last_selection_refusal"):
+        when = specification.get("last_selection_refusal_at")
+        lines.append(
+            f"Last refused selection{f' ({when})' if when else ''}: {specification['last_selection_refusal']}"
+        )
+    return tuple(lines)
 
 
 def _selected_mission(command: str) -> tuple[str | None, str | None, str | None]:
@@ -191,11 +219,15 @@ def list_entries(args: argparse.Namespace) -> CommandResult:
         lines.append("")
         if selected:
             lines.append(
-                "* selected: it starts from the GUI, or airborne from the RC switch's Mission position."
+                "* selected: stored on the vehicle; it starts from the GUI, or airborne from the RC "
+                "switch's Mission position."
             )
         else:
             lines.append(f"The selected mission is unknown: {unknown}.")
-        lines.append("Select another with: iii mission select <CATALOG ID>   (iii mission select --default for the default)")
+        lines.append(
+            "Select another with: iii mission select <CATALOG ID>   "
+            "(iii mission select --default resets to the profile default)"
+        )
 
     where = f" for profile {profile}" if profile else ""
     summary = f"{len(entries)} mission{'s' if len(entries) != 1 else ''}{where}"
@@ -294,10 +326,17 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     show_parser.add_argument("catalog_id")
     show_parser.set_defaults(func=show, _iii_mutating=False)
 
-    select_parser = actions.add_parser("select", help="Select an installed mission catalog entry transactionally")
+    select_parser = actions.add_parser(
+        "select",
+        help="Select an installed mission catalog entry; the selection is stored on the vehicle",
+    )
     select_parser.add_argument(
         "catalog_id", nargs="?",
         help="the mission's catalog ID, as listed by 'iii mission list' (e.g. opti-track-hover)",
     )
-    select_parser.add_argument("--default", action="store_true", help="Restore the profile default")
+    select_parser.add_argument(
+        "--default",
+        action="store_true",
+        help="Reset to the profile default (clears the selection stored on the vehicle)",
+    )
     select_parser.set_defaults(func=select, _iii_mutating=True)
