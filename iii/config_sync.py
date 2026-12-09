@@ -21,6 +21,11 @@ Two ways to write, chosen on the runtime host:
 - no configuration server runs (III shut down), or it runs another profile:
   the living files are written directly, since nothing writes them back.
 
+Arming is held at III's arming authority while either writes: the Runtime
+API's sync route holds it around the server's batch, and the file write asks
+the Runtime API to hold it (``POST /cli/configuration/sync-hold``) when an
+authority runs; with III shut down none runs and nothing is held.
+
 Both are refused on an aircraft profile unless PX4 reports the aircraft
 disarmed and landed; ``--force`` proceeds only when that state is unknown or
 cannot be read, never for an aircraft reported armed or in flight.
@@ -304,6 +309,29 @@ def vehicle_gate(environment: Mapping[str, str], profile: str, *, force: bool) -
     if overridable and force:
         return VehicleGate(True, flying, f"{reason}; overridden by --force", forced=True)
     return VehicleGate(False, flying, reason, overridable=overridable)
+
+
+def hold_arming(environment: Mapping[str, str], hold: bool) -> dict[str, Any]:
+    """Hold or release arming at III's arming authority around the file write."""
+
+    try:
+        reply = runtime_api(environment).configuration_sync_hold(hold)
+    except RuntimeApiError as exc:
+        detail = (
+            "the Runtime API has no sync hold (an older runtime)"
+            if "HTTP 404" in str(exc)
+            else f"the Runtime API could not be asked ({exc})"
+        )
+        return {"authority": None, "held": False, "detail": f"{detail}; no arming hold was placed"}
+    held = bool(reply.get("held"))
+    authority = reply.get("authority")
+    if held:
+        detail = "arming was held at the arming authority during the write"
+    elif authority is False:
+        detail = "no arming authority runs (III shut down), so no arming hold was needed"
+    else:
+        detail = "no arming hold was placed"
+    return {"authority": authority, "held": held, "detail": detail}
 
 
 def write_path(environment: Mapping[str, str], profile: str) -> tuple[str, dict[str, Any] | None]:
@@ -793,8 +821,14 @@ def apply(args: argparse.Namespace) -> CommandResult:
                     ),
                 )
             return _server_outcome(payload, reply)
-        payload["result"] = write_defaults(payload, document, environment=environment)
+        hold = hold_arming(environment, True)
+        try:
+            payload["result"] = write_defaults(payload, document, environment=environment)
+        finally:
+            if hold["held"]:
+                hold_arming(environment, False)
         payload["result"]["write_path"] = "file"
+        payload["arming_hold"] = hold
     except Exception as exc:  # noqa: BLE001 - every refusal is a typed result
         return _result(
             Outcome.REJECTED,
@@ -814,8 +848,8 @@ def apply(args: argparse.Namespace) -> CommandResult:
         Outcome.SUCCESS,
         "III_CONFIG_SYNC_APPLIED",
         f"{len(written)} {profile} parameters were set to the tracked default in the living "
-        f"files (no configuration server runs {profile}); {kept}. They take effect at the "
-        "next system start.",
+        f"files (no configuration server runs {profile}); {kept}; "
+        f"{payload['arming_hold']['detail']}. They take effect at the next system start.",
         payload,
     )
 

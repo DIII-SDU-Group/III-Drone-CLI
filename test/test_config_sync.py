@@ -107,6 +107,9 @@ class _Api:
         self.revision = 3
         self.bodies = []
         self.reply = None
+        self.authority = False  # III shut down: no arming authority
+        self.holds = []  # (hold, the living default's bytes at that moment)
+        self.watch = None
 
     def vehicle_status(self):
         if isinstance(self.vehicle, Exception):
@@ -119,6 +122,12 @@ class _Api:
             raise RuntimeApiError("Runtime API request failed with HTTP 503: unavailable")
         return {"status": {}, "manifest": {"status": {
             "tuning_runtime_profile": self.server_profile, "tuning_revision": self.revision}}}
+
+    def configuration_sync_hold(self, hold):
+        if isinstance(self.authority, Exception):
+            raise self.authority
+        self.holds.append((hold, self.watch.read_bytes() if self.watch else None))
+        return {"authority": self.authority, "held": bool(hold and self.authority)}
 
     def configuration_sync_defaults(self, body):
         self.bodies.append(body)
@@ -615,3 +624,82 @@ def test_an_unanswered_server_sync_is_reported_as_unknown(tmp_path, api, error, 
     status, result, _ = _sync(workspace)
 
     assert status != 0 and result["code"] == code
+
+
+# --- The arming hold ------------------------------------------------------------------
+
+
+def test_the_file_write_is_held_at_a_running_arming_authority(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    before = living.read_bytes()
+    api.authority = True
+    api.watch = living
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    # Held before the file changed, released after it was written.
+    (hold, at_hold), (release, at_release) = api.holds
+    assert (hold, release) == (True, False)
+    assert at_hold == before and at_release != before
+    assert result["payload"]["arming_hold"]["held"] is True
+    assert "arming was held" in result["summary"]
+
+
+def test_with_iii_shut_down_the_file_write_proceeds_without_a_hold(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert [hold for hold, _ in api.holds] == [True]  # asked; nothing to release
+    assert result["payload"]["arming_hold"] == {
+        "authority": False,
+        "held": False,
+        "detail": "no arming authority runs (III shut down), so no arming hold was needed",
+    }
+    assert "no arming authority runs" in result["summary"]
+
+
+def test_an_older_runtime_without_the_hold_still_writes_and_says_so(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    api.authority = RuntimeApiError("Runtime API request failed with HTTP 404: Not Found")
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert "no sync hold" in result["payload"]["arming_hold"]["detail"]
+
+
+def test_the_hold_is_released_when_the_file_write_fails(tmp_path, api, monkeypatch):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+    api.authority = True
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config_sync, "write_defaults", broken)
+
+    status, result, _ = _sync(workspace)
+
+    assert status != 0 and "disk full" in json.dumps(result)
+    assert [hold for hold, _ in api.holds] == [True, False]
+
+
+def test_the_server_path_leaves_the_hold_to_the_runtime_route(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+    api.server_profile = "opti_track"
+    api.authority = True
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert api.holds == [] and len(api.bodies) == 1

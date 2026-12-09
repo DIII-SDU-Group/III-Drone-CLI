@@ -195,6 +195,15 @@ class RuntimeApiClient:
 
         return self._request("POST", "/cli/configuration/sync-defaults", body)
 
+    def configuration_sync_hold(self, hold: bool) -> dict[str, Any]:
+        """Hold (or release) arming around ``iii config sync``'s file write.
+
+        ``{"authority": bool, "held": bool}``; nothing is held when no arming
+        authority runs.
+        """
+
+        return self._request("POST", "/cli/configuration/sync-hold", {"hold": hold})
+
     def configuration_living_set(
         self, runtime_profile: str | None = None, reference: str | None = None
     ) -> dict[str, Any]:
