@@ -432,48 +432,64 @@ def test_the_autoboot_command_is_parsed():
 
 
 # -- iii config sync on a booted runtime with the stack stopped ---------------------------
+#
+# The configuration server is always on while III is booted (a boot-level
+# entity): after an auto-boot, with the stack stopped, the sync goes through it.
 
 
 @pytest.mark.parametrize(
-    "process, status, expected",
+    "booted, expected",
     [
-        (False, None, False),  # III shut down: no server process
-        (True, {"booted": True, "managed_nodes": {"configuration_server": "unconfigured"}}, False),
-        (True, {"booted": True, "managed_nodes": {"configuration_server": "active"}}, True),
-        # A process the daemon does not account for: judged as running, as before.
-        (True, None, True),
+        ((False, None), "file"),  # III shut down: no server
+        ((True, "opti_track"), "server"),  # booted (auto-boot), stack stopped or started
+        ((True, "real"), "file"),  # booted with another profile
+        ((True, None), "server"),  # no daemon to ask but a server process: asked
     ],
 )
-def test_config_sync_writes_files_while_the_stack_is_stopped(monkeypatch, process, status, expected):
+def test_config_sync_writes_through_the_server_whenever_iii_is_booted(monkeypatch, booted, expected):
     from iii import config_sync
 
-    monkeypatch.setattr(config_sync, "_server_process_runs", lambda: process)
-    monkeypatch.setattr(config_sync, "_daemon_status", lambda: status)
-    assert config_sync.stack_running() is expected
+    monkeypatch.setattr(config_sync, "booted_profile", lambda: booted)
+    api = type("Api", (), {"configuration_state": lambda self: {"manifest": {"status": {
+        "tuning_runtime_profile": "opti_track", "tuning_revision": 1}}}})()
+    monkeypatch.setattr(config_sync, "runtime_api", lambda environment: api)
+    assert config_sync.write_path({}, "opti_track")[0] == expected
 
 
-def test_config_sync_refuses_a_configured_but_inactive_server(monkeypatch):
+def test_config_sync_waits_for_the_server_of_a_fresh_boot(monkeypatch):
     from iii import config_sync
-
-    monkeypatch.setattr(config_sync, "_server_process_runs", lambda: True)
-    monkeypatch.setattr(
-        config_sync, "_daemon_status",
-        lambda: {"booted": True, "managed_nodes": {"configuration_server": "inactive"}},
-    )
-    with pytest.raises(config_sync.SyncError, match="configuration server is inactive"):
-        config_sync.stack_running()
-
-
-def test_config_sync_waits_for_the_daemon_to_learn_a_fresh_boot(monkeypatch):
-    from iii import config_sync
+    from iii.runtime_api_client import RuntimeApiError
 
     answers = iter([
-        {"booted": True, "managed_nodes": {"configuration_server": "unknown"}},
-        {"booted": True, "managed_nodes": {"configuration_server": "unknown"}},
-        {"booted": True, "managed_nodes": {"configuration_server": "unconfigured"}},
+        RuntimeApiError("Runtime API request failed with HTTP 503: unavailable"),
+        RuntimeApiError("Runtime API request failed with HTTP 503: unavailable"),
+        {"manifest": {"status": {"tuning_runtime_profile": "opti_track", "tuning_revision": 0}}},
     ])
+
+    class _Api:
+        def configuration_state(self):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
     clock = _Clock()
-    monkeypatch.setattr(config_sync, "_server_process_runs", lambda: True)
-    monkeypatch.setattr(config_sync, "_daemon_status", lambda: next(answers))
-    assert config_sync.server_lifecycle(clock=clock, sleep=clock.sleep) == "unconfigured"
+    monkeypatch.setattr(config_sync, "booted_profile", lambda: (True, "opti_track"))
+    monkeypatch.setattr(config_sync, "runtime_api", lambda environment: _Api())
+    assert config_sync.write_path({}, "opti_track", clock=clock, sleep=clock.sleep)[0] == "server"
     assert clock.now == 4.0
+
+
+def test_config_sync_never_writes_the_files_under_a_booted_iii(monkeypatch):
+    from iii import config_sync
+    from iii.runtime_api_client import RuntimeApiError
+
+    class _Api:
+        def configuration_state(self):
+            raise RuntimeApiError("Runtime API request failed with HTTP 503: unavailable")
+
+    clock = _Clock()
+    monkeypatch.setattr(config_sync, "booted_profile", lambda: (True, "opti_track"))
+    monkeypatch.setattr(config_sync, "runtime_api", lambda environment: _Api())
+    with pytest.raises(config_sync.SyncError, match="could not reach the server within 60 s"):
+        config_sync.write_path({}, "opti_track", clock=clock, sleep=clock.sleep)

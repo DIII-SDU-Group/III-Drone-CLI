@@ -150,12 +150,22 @@ def _server_result(body, **overrides):
     return result
 
 
+# The real one; the autouse fixture below replaces it for the other tests.
+REAL_BOOTED_PROFILE = config_sync.booted_profile
+
 @pytest.fixture(autouse=True)
 def api(monkeypatch, tmp_path):
     fake = _Api()
     monkeypatch.setattr(config_sync, "runtime_api", lambda environment: fake)
     monkeypatch.setattr(config_sync, "RUNTIME_ENV", tmp_path / "no-runtime.env")
-    monkeypatch.setattr(config_sync, "stack_running", lambda: fake.server_profile is not None)
+    # A booted III's server that does not answer is not waited for here.
+    monkeypatch.setattr(config_sync, "SERVER_READY_WAIT_SECONDS", 0.0)
+    # III is booted exactly while its (always-on) configuration server runs.
+    monkeypatch.setattr(
+        config_sync,
+        "booted_profile",
+        lambda: (fake.server_profile is not None, fake.server_profile),
+    )
     return fake
 
 
@@ -332,7 +342,7 @@ def test_a_running_server_writes_through_the_runtime_api_not_the_files(tmp_path,
     assert outcome["pending"] == [RIGID_BODY] and outcome["live"] == [BATTERY]
     assert outcome["snapshots"] == ["snapshots/pre_sync_20261209T101500Z.yaml"]
     assert "1 applied live, 1 boot-only pending" in result["summary"]
-    assert "through the running configuration server" in capsys.readouterr().err
+    assert "Written through the configuration server (III is booted)" in capsys.readouterr().err
 
 
 def test_a_parameter_subset_goes_through_the_server_alone(tmp_path, api):
@@ -370,12 +380,14 @@ def test_a_running_server_the_api_cannot_reach_is_never_written_underneath(
     living = _seed(workspace)
     _set(living, **{BATTERY: 21.0})
     before = living.read_bytes()
-    monkeypatch.setattr(config_sync, "stack_running", lambda: True)  # but the API answers 503
+    # Booted, but the API answers 503 (the server is starting or restarting).
+    monkeypatch.setattr(config_sync, "booted_profile", lambda: (True, "opti_track"))
 
     status, result, _ = _sync(workspace)
 
     assert status != 0
-    assert "cannot reach it" in json.dumps(result)
+    text = json.dumps(result)
+    assert "could not reach the server" in text and "III is booted" in text
     assert living.read_bytes() == before and api.bodies == []
 
 
@@ -703,3 +715,71 @@ def test_the_server_path_leaves_the_hold_to_the_runtime_route(tmp_path, api):
 
     assert status == 0, result
     assert api.holds == [] and len(api.bodies) == 1
+
+
+def test_with_the_stack_stopped_the_booted_server_persists_values_for_the_nodes_start(
+    tmp_path, api, capsys
+):
+    # III booted, stack stopped: the always-on server takes the sync; no
+    # managed node runs, so runtime-changeable values are persisted for the
+    # nodes' start instead of applied live.
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    before = living.read_bytes()
+    api.server_profile = "opti_track"
+    api.reply = lambda body: {"accepted": True, "message": None, "overridable": None, "result": _server_result(
+        body, live=[], not_running=[BATTERY],
+    )}
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert len(api.bodies) == 1 and living.read_bytes() == before
+    outcome = result["payload"]["result"]
+    assert outcome["write_path"] == "server" and outcome["not_running"] == [BATTERY]
+    assert "0 applied live, 1 boot-only pending until III restarts, 1 saved" in result["summary"]
+    assert "no running node declares them" in result["summary"]
+    assert "Written through the configuration server (III is booted)" in capsys.readouterr().err
+
+
+def test_the_files_are_written_only_when_iii_is_shut_down(tmp_path, api, monkeypatch):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    # The daemon reports III shut down; the API is never asked for a server.
+    monkeypatch.setattr(config_sync, "booted_profile", lambda: (False, None))
+    api.configuration_state = lambda: pytest.fail("no server is asked while III is shut down")
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert result["payload"]["result"]["write_path"] == "file"
+    assert "III is shut down" in result["summary"]
+    assert _values(living)[BATTERY] == _installed_default("real")["/**"]["ros__parameters"][BATTERY]
+
+
+def test_booted_state_comes_from_the_daemon_and_falls_back_to_the_server_process(monkeypatch):
+    import iii.system_client as system_client
+
+    booted_profile = REAL_BOOTED_PROFILE
+
+    class _Daemon:
+        status = {"booted": True, "profile": "opti_track"}
+
+        def runtime_status(self):
+            if isinstance(self.status, Exception):
+                raise self.status
+            return self.status
+
+    monkeypatch.setattr(system_client, "DaemonClient", _Daemon)
+    assert booted_profile() == (True, "opti_track")
+    _Daemon.status = {"booted": False, "profile": "opti_track"}
+    assert booted_profile() == (False, None)
+
+    # No daemon to ask: a running configuration server process means booted.
+    _Daemon.status = ConnectionRefusedError("no daemon socket")
+    monkeypatch.setattr(config_sync, "server_process_running", lambda: True)
+    assert booted_profile() == (True, None)
+    monkeypatch.setattr(config_sync, "server_process_running", lambda: False)
+    assert booted_profile() == (False, None)

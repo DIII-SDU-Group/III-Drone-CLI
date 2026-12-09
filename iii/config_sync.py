@@ -12,16 +12,17 @@ where the operator interface can load it again.
 
 Two ways to write, chosen on the runtime host:
 
-- the configuration server runs the profile: through the server's durable
-  batch (the GUI Apply's path), via the local Runtime API's
-  ``POST /cli/configuration/sync-defaults``. Runtime-changeable values apply
-  live; boot-only values are persisted and pending until their node starts;
-  the server saves the replaced default as a snapshot, writes the living
-  default set and selects it in one transaction, compensated on failure;
-- no configuration server is active (III shut down, or booted with the stack
-  stopped, as after every daemon start), or it runs another profile: the
-  living files are written directly, since nothing writes them back; a
-  configured but inactive server is refused.
+- III is booted with the profile: through the configuration server, which is
+  always on while III is booted (a boot-level entity, also while the stack is
+  stopped), via the local Runtime API's ``POST /cli/configuration/sync-defaults``
+  and the server's durable batch (the GUI Apply's path). Runtime-changeable
+  values apply live on the nodes that run; a value no running node declares
+  (the stack is stopped) is persisted and set on its node when it starts;
+  boot-only values are persisted and pending until III restarts. The
+  server saves the replaced default as a snapshot, writes the living default
+  set and selects it in one transaction, compensated on failure;
+- III is shut down, or booted with another profile: the living files are
+  written directly, since no server holds them.
 
 Arming is held at III's arming authority while either writes: the Runtime
 API's sync route holds it around the server's batch, and the file write asks
@@ -47,6 +48,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 import yaml
@@ -68,6 +70,9 @@ VIRTUAL_PROFILES = frozenset({"sim", "hil"})
 RUNTIME_ENV = Path("/etc/iii/runtime.env")
 # The server's batch is bounded by its own 30 s transaction timeout.
 SERVER_TIMEOUT_SECONDS = 90.0
+# How long a booted III's configuration server may take to answer (it is
+# loading after a boot or an automatic restart): its daemon readiness timeout.
+SERVER_READY_WAIT_SECONDS = 60.0
 
 
 class SyncError(ValueError):
@@ -212,13 +217,9 @@ def _selector_scope(environment: Mapping[str, str], profile: str) -> str:
     return descriptor.selector_scope
 
 
-CONFIGURATION_SERVER = "configuration_server"
-# After a boot the daemon learns a node's lifecycle state within one state
-# sweep (8 s); wait that long for an unknown one.
-LIFECYCLE_SETTLE_SECONDS = 20.0
+def server_process_running() -> bool:
+    """Whether a configuration server process runs on this host."""
 
-
-def _server_process_runs() -> bool:
     completed = subprocess.run(
         ["pgrep", "-f", "configuration_server"], check=False, capture_output=True, text=True
     )
@@ -226,68 +227,26 @@ def _server_process_runs() -> bool:
     return any(pid.strip() and pid.strip() not in own for pid in completed.stdout.splitlines())
 
 
-def _daemon_status() -> dict[str, Any] | None:
-    """This host's system daemon status, or None when there is no daemon to ask."""
+def booted_profile() -> tuple[bool, str | None]:
+    """``(booted, profile)``: whether III is booted on this host, and with which profile.
+
+    The configuration server is a boot-level entity: it runs exactly while III
+    is booted, holds the booted profile's living values and writes them back,
+    so that profile's living set is written through it, never underneath it.
+    The system daemon says whether III is booted. When the daemon cannot be
+    asked, a running configuration server process counts as booted (profile
+    unknown) and no process as shut down.
+    """
 
     try:
         from .system_client import DaemonClient
 
-        client = DaemonClient()
-        if not client.ping():
-            return None
-        status = client._request({"command": "status"}, timeout_sec=30.0)
-    except Exception:  # noqa: BLE001 - no daemon answer: the server is judged by its process
-        return None
-    return status if isinstance(status, dict) else None
-
-
-def server_lifecycle(*, clock=None, sleep=None) -> str:
-    """The configuration server's lifecycle state on this host.
-
-    ``absent`` (no process), ``unknown`` (a process the system daemon cannot
-    account for, e.g. a direct ``ros2 launch``), else the daemon's label:
-    ``unconfigured``, ``inactive``, ``active``, ... A booted runtime whose
-    stack is stopped runs the server process unconfigured; it is the state
-    after every daemon start (auto-boot).
-    """
-
-    import time
-
-    clock = clock or time.monotonic
-    sleep = sleep or time.sleep
-    if not _server_process_runs():
-        return "absent"
-    deadline = clock() + LIFECYCLE_SETTLE_SECONDS
-    while True:
-        status = _daemon_status()
-        if status is None or not status.get("booted"):
-            return "unknown"
-        label = str((status.get("managed_nodes") or {}).get(CONFIGURATION_SERVER) or "unknown").lower()
-        if label != "unknown" or clock() >= deadline:
-            return label
-        sleep(2.0)
-
-
-def stack_running() -> bool:
-    """Whether the configuration server holds this host's living values.
-
-    An active server holds them in memory and writes them back, so its
-    profile's living set is then written through it, never underneath it. An
-    unconfigured one (III booted, the stack stopped) or none holds nothing:
-    the files are written directly and read at the next start. A configured
-    but inactive one holds values without serving writes: refused.
-    """
-
-    state = server_lifecycle()
-    if state in ("absent", "unconfigured", "finalized"):
-        return False
-    if state in ("active", "unknown"):
-        return True
-    raise SyncError(
-        f"the configuration server is {state}: it holds the living values but does not serve "
-        "writes; nothing was written. Stop the stack (iii system stop) to write the files "
-        "directly, or start it (iii system start) to write through the server"
-    )
+        status = DaemonClient().runtime_status()
+    except Exception:  # noqa: BLE001 - no daemon to ask
+        return server_process_running(), None
+    profile = status.get("profile") if isinstance(status, Mapping) else None
+    booted = bool(status.get("booted")) if isinstance(status, Mapping) else False
+    return booted, (str(profile) if booted and profile else None)
 
 
 def runtime_api(environment: Mapping[str, str]) -> RuntimeApiClient:
@@ -399,20 +358,35 @@ def hold_arming(environment: Mapping[str, str], hold: bool) -> dict[str, Any]:
     return {"authority": authority, "held": held, "detail": detail}
 
 
-def write_path(environment: Mapping[str, str], profile: str) -> tuple[str, dict[str, Any] | None]:
-    """``("server", status)`` when the running configuration server holds the
-    profile, else ``("file", status or None)``."""
+def write_path(
+    environment: Mapping[str, str], profile: str, *, clock=None, sleep=None
+) -> tuple[str, dict[str, Any] | None]:
+    """``("server", status)`` while III is booted with the profile (its always-on
+    configuration server holds it, stack started or stopped), else
+    ``("file", None)``: III shut down, or booted with another profile."""
 
-    if not stack_running():
+    booted, booted_as = booted_profile()
+    if not booted or (booted_as is not None and booted_as != profile):
         return "file", None
-    try:
-        state = runtime_api(environment).configuration_state()
-    except RuntimeApiError as exc:
-        raise SyncError(
-            "a configuration server runs here but the local Runtime API cannot reach it "
-            f"({exc}); nothing was written. Retry when it answers, or shut III down "
-            "(iii system shutdown) to write the files directly"
-        ) from None
+    # Right after a boot (an auto-boot at the daemon's start) or an automatic
+    # restart the server takes a few seconds to load: wait for it, bounded.
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    deadline = clock() + SERVER_READY_WAIT_SECONDS
+    while True:
+        try:
+            state = runtime_api(environment).configuration_state()
+            break
+        except RuntimeApiError as exc:
+            if clock() >= deadline:
+                raise SyncError(
+                    "III is booted, so its configuration server holds the living parameters, but "
+                    f"the local Runtime API could not reach the server within "
+                    f"{SERVER_READY_WAIT_SECONDS:.0f} s ({exc}; it may be starting or restarting); "
+                    "nothing was written. Retry when it answers, or shut III down "
+                    "(iii system shutdown) to write the files directly"
+                ) from None
+            sleep(2.0)
     status = ((state.get("manifest") or {}).get("status") or {}) if isinstance(state, dict) else {}
     server_profile = status.get("tuning_runtime_profile")
     if not server_profile:
@@ -526,13 +500,15 @@ def show(plan: Mapping[str, Any], source: str, *, stream=None) -> None:
             )
             if plan.get("write_path") == "server":
                 lines.append(
-                    "Written through the running configuration server: runtime-changeable "
-                    "values apply now, boot-only values when their node starts next."
+                    "Written through the configuration server (III is booted): runtime-changeable "
+                    "values apply now on the nodes that run, values no running node declares "
+                    "when their node starts, boot-only values when III restarts."
                 )
             elif plan.get("write_path") == "file":
                 lines.append(
-                    f"No configuration server is active for {profile}: the living files are written "
-                    "directly; the values take effect at the next system start."
+                    f"III is shut down or booted with another profile, so no configuration server "
+                    f"holds {profile}: the living files are written directly; the values take "
+                    "effect when III next boots and starts with this profile."
                 )
     if plan["not_in_installed_schema"]:
         lines.append(
@@ -760,8 +736,9 @@ def _server_outcome(payload: dict[str, Any], reply: Mapping[str, Any]) -> Comman
             "III_CONFIG_SYNC_APPLIED",
             f"{len(payload['changes'])} {profile} parameters were set to the tracked default "
             f"through the configuration server (revision {result.get('revision')}): {live} "
-            f"applied live, {pending} boot-only pending until their node starts, {idle} kept "
-            f"for nodes not running now; {kept}; {result.get('set')} is the active set.",
+            f"applied live, {pending} boot-only pending until III restarts, {idle} saved "
+            "and taken when their node starts (no running node declares them: the stack is "
+            f"stopped or the node does not run); {kept}; {result.get('set')} is the active set.",
             payload,
         )
     reason = str(result.get("reason") or "the configuration server refused the sync")
@@ -828,7 +805,7 @@ def apply(args: argparse.Namespace) -> CommandResult:
         path, server_status = write_path(environment, profile) if writing else ("file", None)
         if writing and path != payload.get("write_path", path):
             raise SyncError(
-                "the configuration server started or stopped after planning; run the command again"
+                "III was booted or shut down after planning; run the command again"
             )
         current = evaluate(
             profile,
@@ -913,8 +890,9 @@ def apply(args: argparse.Namespace) -> CommandResult:
         Outcome.SUCCESS,
         "III_CONFIG_SYNC_APPLIED",
         f"{len(written)} {profile} parameters were set to the tracked default in the living "
-        f"files (no configuration server is active for {profile}); {kept}; "
-        f"{payload['arming_hold']['detail']}. They take effect at the next system start.",
+        f"files (III is shut down or booted with another profile, so no configuration server "
+        f"holds {profile}); {kept}; {payload['arming_hold']['detail']}. They take effect when "
+        f"III next boots and starts {profile}.",
         payload,
     )
 
@@ -972,9 +950,11 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "(the default) writes nothing: a start already adds new parameters and keeps "
         "tuned values. --mode defaults writes the tracked default's values into the "
         "living default set and selects it, after saving the set it replaces as a "
-        "snapshot. While the configuration server runs the profile, the write goes "
-        "through it like a GUI Apply: runtime-changeable values apply live, boot-only "
-        "values when their node starts next. With III shut down the living files are "
+        "snapshot. While III is booted with the profile (stack started or stopped), the "
+        "write goes through its always-on configuration server like a GUI Apply: "
+        "runtime-changeable values apply live on the nodes that run, values no running "
+        "node declares when their node starts, boot-only values when III restarts. "
+        "With III shut down (or booted with another profile) the living files are "
         "written directly. Refused on real and opti_track unless PX4 reports the "
         "aircraft disarmed; --force passes only a vehicle state that cannot be read. "
         "Run from the III workspace; from a ground computer the command "

@@ -4,10 +4,10 @@ Two sides are read, and nothing is written to either:
 
 - the runtime host (the Pi, or the devcontainer for SIM) through its Runtime
   API: the configuration server for the profile it runs (live values, pending
-  boot-only values, the journal, the snapshots), otherwise the profile's
-  living set on the host's disk (``/cli/configuration/living-set``), which
-  also works for the other profile of a family and while the system is
-  stopped;
+  boot-only values, the journal, the snapshots; always on while III is
+  booted, also with the stack stopped), otherwise the profile's living set on
+  the host's disk (``/cli/configuration/living-set``), which also works for
+  the other profile of a family and while III is shut down;
 - this checkout: the tracked defaults, the parameter manifest and the
   runtime-profile to parameter-family mapping (``profiles.json``).
 
@@ -307,7 +307,8 @@ class Runtime:
                 if code is None:
                     raise ConfigReadError(f"the runtime host {self.where} cannot be reached: {exc}") from None
                 self._state_problem = (
-                    "the configuration server is not running (the system is stopped or starting)"
+                    "the configuration server is not running (III is shut down, or the server is "
+                    "starting or restarting)"
                     if code == 503
                     else str(exc)
                 )
