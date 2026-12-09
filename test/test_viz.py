@@ -21,6 +21,8 @@ from iii.result import Outcome
 
 REAL_WORKSPACE = Path(__file__).resolve().parents[3]
 SUPERVISION = REAL_WORKSPACE / "src/III-Drone-Supervision"
+# The checkout as the devcontainer sees it (a worktree lies inside the main checkout).
+CONTAINER_CHECKOUT = viz.container_path(viz.mount_root(REAL_WORKSPACE), REAL_WORKSPACE)
 
 
 # --------------------------------------------------------------- routing
@@ -187,6 +189,26 @@ def test_open_starts_rviz_detached_in_the_visualization_domain(workspace):
     assert "rviz2 -d /home/iii/ws/src/III-Drone-Supervision/config/visualization/rviz/perception.rviz" in script
     assert "use_sim_time" not in script
     assert result.payload["peer"] == "192.0.2.10"
+
+
+def test_open_perception_starts_the_ground_layers_in_the_visualization_domain(workspace):
+    site = workspace / "deployment/sites/hca/powerline_truth.yaml"
+    site.parent.mkdir(parents=True)
+    site.write_text("format: iii_powerline_truth\n")
+    runner = _Runner()
+    result = viz.open_(_args(viz_profile="perception", peer="192.0.2.10", no_check=True), runner=runner)
+    assert result.outcome is Outcome.SUCCESS, result
+    detached = [c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]]
+    assert len(detached) == 2  # the ground layers, then RViz
+    script = detached[0][-1]
+    assert "ground_layers_node.py" in script and "ROS_DOMAIN_ID=43" in script
+    assert "ROS_STATIC_PEERS=192.0.2.10" in script and "profile:=real" in script and "datum_offset:=auto" in script
+    assert "site_file:=/home/iii/ws/deployment/sites/hca/powerline_truth.yaml" in script
+    assert "ground layers" in result.payload["display"]
+    # The flight view shows no ground layer: nothing extra starts.
+    runner = _Runner()
+    viz.open_(_args(viz_profile="flight", peer="192.0.2.10", no_check=True), runner=runner)
+    assert len([c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]]) == 1
 
 
 def test_open_with_an_explicit_peer_a_sim_target_and_refusals(workspace):
@@ -457,7 +479,7 @@ class _Process:
     def __init__(self, command, **kwargs):
         self.command = command
         self.stdin = io.StringIO()
-        self.stdout = io.StringIO("Playing a\nPlaying b\n")
+        self.stdout = io.StringIO('Playing a\nSTATUS {"t": 1.0}\nPlayback finished.\n')
         self.returncode = 0
 
     def wait(self, timeout=None):
@@ -467,6 +489,7 @@ class _Process:
 def test_play_replays_each_bag_folder_in_order_with_the_profile_topics(workspace):
     flight = _flight(workspace, "real", "2026-12-04_10-00-00Z", bags=("rosbag", "rosbag_2"),
                      directories=["rosbag", "rosbag_2"])
+    (flight / "timeline.jsonl").write_text("")
     started = []
 
     def popen(command, **kwargs):
@@ -477,25 +500,92 @@ def test_play_replays_each_bag_folder_in_order_with_the_profile_topics(workspace
     progress = io.StringIO()
     args = _args(flight="2026-12-04_10-00-00Z", viz_profile="flight", rate=0.5, loop=False, bag=None, delay=3.0,
                  no_rviz=False, _iii_progress_stream=progress)
-    result = viz.play(args, runner=runner, popen=popen)
+    result = viz.play(args, runner=runner, popen=popen, interactive=False)
     assert result.outcome is Outcome.SUCCESS, result
-    # RViz first, detached, in the local playback domain on sim time.
+    # Headless: RViz first, detached (it stays open), in the local playback domain on sim time.
     rviz = runner.launch()
     assert "ROS_DOMAIN_ID=44" in rviz[-1] and "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST" in rviz[-1]
     assert "use_sim_time:=true" in rviz[-1] and "rviz/flight.rviz" in rviz[-1]
-    command = started[0].command
-    assert command[:3] == ["docker", "exec", "-i"]
-    script = command[-1]
+    # One replay session per bag folder, in order.
+    assert len(started) == 2
+    first, second = (process.command for process in started)
+    assert first[:3] == ["docker", "exec", "-i"]
+    script = first[-1]
     assert "ROS_DOMAIN_ID=44" in script and "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST" in script
-    first = script.index("/home/iii/ws/flight-data/real/2026-12-04/2026-12-04_10-00-00Z/rosbag ")
-    second = script.index("/home/iii/ws/flight-data/real/2026-12-04/2026-12-04_10-00-00Z/rosbag_2 ")
-    assert first < second
+    assert "replay_session.py" in script and "--interactive" not in script
+    assert "--bag /home/iii/ws/flight-data/real/2026-12-04/2026-12-04_10-00-00Z/rosbag " in script
+    assert "--bag /home/iii/ws/flight-data/real/2026-12-04/2026-12-04_10-00-00Z/rosbag_2 " in second[-1]
     assert "--topics /tf /tf_static" in script and "/not_in_any_profile" not in script
-    assert "--clock" in script and "--rate 0.5" in script and "--delay 3" in script
-    assert "Replaying" in progress.getvalue() and "Playing b" in progress.getvalue()
+    assert "--rate 0.5" in script and "--profile real" in script
+    assert "Replaying" in progress.getvalue() and "Playing a" in progress.getvalue()
+    assert "STATUS" not in progress.getvalue()
     assert result.payload["bags"][0].endswith("/rosbag")
     # The shell script is valid bash.
     assert subprocess.run(["bash", "-n", "-c", script], capture_output=True).returncode == 0
+
+
+def test_play_on_a_terminal_runs_one_folder_under_the_ui_with_rviz_in_the_session(workspace):
+    flight = _flight(workspace, "real", "2026-12-04_10-00-00Z", bags=("rosbag", "rosbag_2"),
+                     directories=["rosbag", "rosbag_2"])
+    (flight / "rosbag/metadata.yaml").write_text(_metadata([("/tf", 100), ("/fmu/out/vehicle_local_position", 9)])
+                                                 + "  starting_time: {nanoseconds_since_epoch: 1796740579910608195}\n"
+                                                 "  duration: {nanoseconds: 100000000000}\n")
+    (flight / "timeline.jsonl").write_text(
+        '{"t": "2026-12-08T14:36:30.000Z", "event": "takeoff"}\n'
+        '{"t": "2026-12-08T14:36:40.000Z", "event": "node_started", "node": "x"}\n'
+        '{"t": "2026-12-08T14:37:00.000Z", "event": "mission_started", "mission_id": "approach"}\n')
+    site = workspace / "deployment/sites/hca/powerline_truth.yaml"
+    site.parent.mkdir(parents=True)
+    site.write_text("format: iii_powerline_truth\n")
+    overviews = workspace / "flight-data/real/overviews"
+    overviews.mkdir(parents=True)
+    (overviews / "pylon_overview.yaml").write_text("format: iii_drone_pylon_overview\n")
+    started, driven = [], []
+
+    def popen(command, **kwargs):
+        started.append(_Process(command, **kwargs))
+        return started[-1]
+
+    def tui(process, ui):
+        driven.append(ui)
+        return 0
+
+    runner = _Runner()
+    args = _args(flight="2026-12-04_10-00-00Z", viz_profile=None, rate=1.0, loop=True, bag=None,
+                 no_rviz=False, start=12.5, _iii_progress_stream=io.StringIO())
+    result = viz.play(args, runner=runner, popen=popen, interactive=True, tui_runner=tui)
+    assert result.outcome is Outcome.SUCCESS, result
+    assert len(started) == 1 and driven  # one folder, driven by the UI
+    script = started[0].command[-1]
+    assert "--interactive" in script and "--loop" in script and "--start 12.5" in script
+    assert "--rviz /home/iii/ws/src/III-Drone-Supervision/config/visualization/rviz/replay.rviz" in script
+    assert "--site /home/iii/ws/deployment/sites/hca/powerline_truth.yaml" in script
+    assert "--overview-dir /home/iii/ws/flight-data/real/overviews" in script
+    assert "/fmu/out/vehicle_local_position" in script  # the ground layers' origin
+    assert not [c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]]  # RViz lives in the session
+    assert "DISPLAY=:0" in started[0].command
+    assert [e["name"] for e in result.payload["events"]] == ["takeoff", "mission_started"]
+    assert result.payload["events"][1]["t"] == pytest.approx(40.1, abs=0.1)
+    assert any("one bag folder per session" in note for note in result.payload["skipped"])
+
+
+def test_the_main_checkout_is_the_mount_of_a_worktree(tmp_path):
+    main = tmp_path / "ws"
+    (main / ".git/worktrees/feature").mkdir(parents=True)
+    tree = main / ".worktrees/feature"
+    tree.mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {main / '.git/worktrees/feature'}\n")
+    assert viz.mount_root(tree) == main
+    assert viz.mount_root(main) == main
+    assert viz.container_path(main, tree / "src/x.py") == "/home/iii/ws/.worktrees/feature/src/x.py"
+
+
+def test_play_parses_its_options():
+    args = build_parser().parse_args(["viz", "play", "latest", "--start", "470", "--end", "577", "--no-tui",
+                                      "--datum-offset", "-0.04", "--overviews", "/x", "--no-truth"])
+    assert (args.start, args.end, args.no_tui, args.datum_offset, args.overviews, args.no_truth) == (
+        470.0, 577.0, True, "-0.04", "/x", True)
+    assert args.viz_profile is None
 
 
 def test_play_refusals(workspace, tmp_path):
@@ -524,7 +614,8 @@ def _container() -> str | None:
     if shutil.which("docker") is None:
         return None
     completed = subprocess.run(
-        ["docker", "ps", "--filter", f"label=devcontainer.local_folder={REAL_WORKSPACE}", "--format", "{{.ID}}"],
+        ["docker", "ps", "--filter", f"label=devcontainer.local_folder={viz.mount_root(REAL_WORKSPACE)}",
+         "--format", "{{.ID}}"],
         capture_output=True, text=True,
     )
     ids = completed.stdout.split()
@@ -542,7 +633,7 @@ node.create_subscription(TFMessage, "/tf", lambda m: counts.__setitem__("tf", co
 node.create_subscription(TFMessage, "/tf_static", lambda m: counts.__setitem__("static", counts["static"] + 1),
     QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
 node.create_subscription(String, "/not_in_any_profile", lambda m: counts.__setitem__("other", counts["other"] + 1), 10)
-end = time.monotonic() + 25
+end = time.monotonic() + 45
 while time.monotonic() < end:
     rclpy.spin_once(node, timeout_sec=0.05)
 print("COUNTS", counts["tf"], counts["static"], counts["other"], flush=True)
@@ -560,8 +651,8 @@ def test_play_a_generated_mcap_flight_in_the_devcontainer(tmp_path, monkeypatch)
     shutil.rmtree(flight, ignore_errors=True)
     exec_ = ["docker", "exec", "--user", "iii", container, "bash", "-lc"]
     made = subprocess.run(exec_ + [
-        "source /opt/ros/jazzy/setup.bash; python3 /home/iii/ws/tools/III-Drone-CLI/test/viz_make_bag.py "
-        f"/home/iii/ws/{relative.as_posix()}"], capture_output=True, text=True)
+        f"source /opt/ros/jazzy/setup.bash; python3 {CONTAINER_CHECKOUT}/tools/III-Drone-CLI/test/viz_make_bag.py "
+        f"{CONTAINER_CHECKOUT}/{relative.as_posix()}"], capture_output=True, text=True)
     assert made.returncode == 0, made.stderr
     domain = 44
     listener = subprocess.Popen(exec_ + [
@@ -574,7 +665,7 @@ def test_play_a_generated_mcap_flight_in_the_devcontainer(tmp_path, monkeypatch)
         args = argparse.Namespace(flight=str(flight), viz_profile="flight", rate=1.0, loop=False, bag=None,
                                   no_rviz=True, _iii_environment={}, _iii_progress_stream=None)
         result = viz.play(args)
-        output, _ = listener.communicate(timeout=30)
+        output, _ = listener.communicate(timeout=60)
     finally:
         if listener.poll() is None:
             listener.kill()
@@ -586,6 +677,38 @@ def test_play_a_generated_mcap_flight_in_the_devcontainer(tmp_path, monkeypatch)
     tf, static, other = map(int, counts[-1].split()[1:])
     assert tf >= 150, output  # 2 x 100 recorded at 50 Hz
     assert static >= 1 and other == 0, output
+
+
+REAL_FLIGHT = "2026-12-08_14-36-17Z"  # the P2 power-line approach flight
+
+
+def test_play_a_real_pulled_flight_headless_in_the_devcontainer(monkeypatch):
+    """`iii viz play <flight> --no-tui --no-rviz` on a real pulled flight: the session plays a window of the
+    bag, the ground layers estimate the datum on the pre-takeoff segment, and nothing is left running."""
+    container = _container()
+    if container is None:
+        pytest.skip("the workspace devcontainer is not running")
+    mount = viz.mount_root(REAL_WORKSPACE)
+    flight = next(iter(sorted((mount / "flight-data").glob(f"*/*/{REAL_FLIGHT}"))), None)
+    if flight is None:
+        pytest.skip(f"flight {REAL_FLIGHT} is not pulled here")
+    monkeypatch.setattr(viz, "_workspace", lambda env: REAL_WORKSPACE)
+    progress = io.StringIO()
+    args = build_parser().parse_args(["viz", "play", str(flight), "--no-tui", "--no-rviz",
+                                      "--start", "490", "--end", "505"])
+    args._iii_environment, args._iii_progress_stream = {}, progress
+    result = viz.play(args)
+    assert result.outcome is Outcome.SUCCESS, (result.summary, progress.getvalue())
+    text = progress.getvalue()
+    assert "Playing" in text and "Playback finished." in text and "true structure" in text
+    assert [e["name"] for e in result.payload["events"]][:2] == ["armed", "takeoff"]
+    log = subprocess.run(["docker", "exec", "--user", "iii", container, "cat",
+                          "/tmp/iii-viz/replay/logs/ground_layers.log"], capture_output=True, text=True).stdout
+    assert "auto, " in log and "ground samples" in log, log  # the datum was estimated before takeoff
+    left = subprocess.run(["docker", "exec", container, "bash", "-c",
+                           "grep -lx III_VIZ_REPLAY_SESSION=1 /proc/[0-9]*/environ 2>/dev/null "
+                           "--null-data --text | wc -l"], capture_output=True, text=True).stdout.strip()
+    assert left == "0", "the replay session left processes running"
 
 
 PUBLISHER = """

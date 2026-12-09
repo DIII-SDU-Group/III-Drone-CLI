@@ -4,8 +4,9 @@ docs/live-visualization.md. On the runtime host (routed there like ``iii
 system``): ``start <profile>``, ``stop`` and ``status`` of the system daemon's
 forwarding service, off by default. On the ground computer: ``open
 <profile>`` starts RViz in this checkout's devcontainer in the visualization
-domain, and ``play <flight> --profile <profile>`` replays a pulled flight's
-bags into a laptop-local domain with the same RViz configuration.
+domain, and ``play <flight>`` replays a pulled flight's bag into a
+laptop-local domain with the perception layers, the site's true structure
+and the stored overviews, under a terminal UI (``viz_replay.py``).
 
 The profiles are ``config/visualization/*.yaml`` in III-Drone-Supervision,
 loaded from the checkout.
@@ -347,6 +348,45 @@ def launch_rviz(
     return log
 
 
+GROUND_LAYERS_RELATIVE = Path("src/III-Drone-Supervision/iii_drone_supervision/visualization/ground_layers_node.py")
+
+
+def launch_ground_layers(
+    container: str,
+    mount: Path,
+    workspace: Path,
+    *,
+    domain: int,
+    discovery: str,
+    peer: str | None,
+    profile: str,
+    runner: Runner = _run,
+) -> str | None:
+    """Start (or restart) the live ground layers detached in the container; returns its log, or None without a site."""
+    from . import viz_replay
+
+    site = workspace / viz_replay.SITE_RELATIVE
+    if not site.is_file():
+        return None
+    log = f"{RVIZ_LOG_DIR}/ground-layers-live.log"
+    pid = f"{RVIZ_LOG_DIR}/ground-layers-live.pid"
+    arguments = ["python3", container_path(mount, workspace / GROUND_LAYERS_RELATIVE), "--ros-args",
+                 "-p", f"site_file:={container_path(mount, site)}", "-p", f"profile:={profile}",
+                 "-p", "datum_offset:=auto"]
+    overviews = workspace / "flight-data" / profile / "overviews"
+    if overviews.is_dir():
+        arguments += ["-p", f"overview_dir:={container_path(mount, overviews)}"]
+    script = (
+        _ros_exports(domain, discovery, peer)
+        + f"mkdir -p {RVIZ_LOG_DIR}; [ -r {pid} ] && kill $(cat {pid}) 2>/dev/null; echo $$ > {pid}; "
+        + f"exec {shlex.join(arguments)} > {shlex.quote(log)} 2>&1"
+    )
+    completed = runner(_exec(container, script, {}, detach=True))
+    if completed.returncode:
+        raise VizError("III_VIZ_GROUND_LAYERS_FAILED", f"the ground layers did not start: {(completed.stderr or '').strip()}")
+    return log
+
+
 def _peer_address(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[str | None, str]:
     """The runtime host's IPv4 address for unicast discovery, and a note."""
     if getattr(args, "peer", None):
@@ -668,11 +708,17 @@ def open_(args: argparse.Namespace, *, runner: Runner = _run) -> CommandResult:
     try:
         workspace, module, profile = _ground_setup("open", args.viz_profile, env)
         domain = module.viz_domain_id(env)
-        container = container_id(workspace, runner)
-        x_env = _x_environment(workspace, env)
+        mount = mount_root(workspace)
+        container = container_id(mount, runner)
+        x_env = _x_environment(mount, env)
         peer, discovery_note = _peer_address(args, env)
+        ground_log = None
+        if any(topic in getattr(module, "GROUND_LAYER_TOPICS", ()) for _, topic in module.rviz_topics(profile.rviz)):
+            target = getattr(args, "runtime_target", None) or env.get("III_RUNTIME_TARGET") or "real"
+            ground_log = launch_ground_layers(container, mount, workspace, domain=domain, discovery="SUBNET",
+                                              peer=peer, profile=str(target), runner=runner)
         log = launch_rviz(
-            container, container_path(workspace, profile.rviz), profile.name, x_env,
+            container, container_path(mount, profile.rviz), profile.name, x_env,
             domain=domain, discovery="SUBNET", peer=peer, sim_time=False, runner=runner,
         )
     except VizError as exc:
@@ -682,6 +728,8 @@ def open_(args: argparse.Namespace, *, runner: Runner = _run) -> CommandResult:
         f"  configuration {profile.rviz}",
         f"  log in the devcontainer: {log}",
     ]
+    if ground_log:
+        lines.append(f"  ground layers (true structure, stored overviews): log {ground_log}")
     payload: dict[str, Any] = {"profile": profile.name, "domain": domain, "peer": peer,
                                "container": container, "log": log}
     if getattr(args, "no_check", False):
@@ -799,67 +847,123 @@ def bag_topics(folder: Path) -> list[str]:
     return names
 
 
-def play_script(bags: Sequence[tuple[str, Sequence[str]]], *, rate: float, loop: bool, delay: float = 3.0) -> str:
-    """Plays the bags one after another; stops when its stdin closes (Ctrl-C)."""
-    lines = []
-    for path, topics in bags:
-        # --delay: each player is a new DDS participant; RViz discovers it
-        # only at its next participant announcement (about every 3 s), so
-        # without the pause the first seconds of a bag are lost.
-        arguments = ["ros2", "bag", "play", path, "--clock", "--disable-keyboard-controls",
-                     "--delay", f"{delay:g}", "--rate", f"{rate:g}", "--topics", *topics]
-        if loop:
-            arguments.append("--loop")
-        lines.append(
-            f'[ -z "$stopped" ] && {{ echo {shlex.quote("Playing " + path)}; '
-            f"{shlex.join(arguments)} || status=$?; }}"
-        )
-    inner = "\n".join([
-        "status=0; stopped=",
-        'trap "stopped=1" INT',
-        # The watcher: when the CLI goes away (Ctrl-C), stdin closes. Builtin
-        # read keeps it one process, so the kill below ends it.
-        # (Explicit <&3: a background job's stdin is /dev/null otherwise.)
-        "exec 3<&0",
-        "( while read -r _; do :; done; kill -INT -- -$$ ) <&3 >/dev/null 2>&1 & watcher=$!",
-        *lines,
-        "kill $watcher 2>/dev/null",
-        '[ -n "$stopped" ] && exit 130',
-        "exit $status",
-    ])
-    return "exec setsid -w bash -c " + shlex.quote(inner)
+def mount_root(workspace: Path) -> Path:
+    """The checkout the devcontainer mounts: the main one when ``workspace`` is a git worktree inside it."""
+    git = workspace / ".git"
+    if git.is_file():
+        text = git.read_text(encoding="utf-8").strip()
+        if text.startswith("gitdir:"):
+            gitdir = Path(text.split(":", 1)[1].strip())
+            gitdir = gitdir if gitdir.is_absolute() else (workspace / gitdir).resolve()
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                main = gitdir.parent.parent.parent
+                if workspace.resolve().is_relative_to(main.resolve()):
+                    return main
+    return workspace
 
 
-def play(args: argparse.Namespace, *, runner: Runner = _run, popen=subprocess.Popen) -> CommandResult:
+def _replay_view(module, workspace: Path, profile_name: str | None):
+    """(topics, RViz configuration) of the replay: one profile's, or every profile's with the replay view."""
+    directory = workspace / SUPERVISION_RELATIVE / "config" / "visualization"
+    if profile_name:
+        try:
+            profile = module.load_profile(profile_name, directory)
+        except module.ProfileError as exc:
+            raise VizError("III_VIZ_PROFILE_INVALID", str(exc)) from exc
+        return list(profile.topic_names), profile.rviz, profile.name
+    topics: list[str] = []
+    for name in module.available_profiles(directory):
+        topics += [t for t in module.load_profile(name, directory).topic_names if t not in topics]
+    rviz = directory / "rviz" / "replay.rviz"
+    return topics, rviz, "replay"
+
+
+def _profile_from_path(flight: Path) -> str:
+    """``real`` for flight-data/real/<date>/<flight>; "" when the path says nothing."""
+    parts = flight.resolve().parts
+    return parts[parts.index("flight-data") + 1] if "flight-data" in parts[:-1] else ""
+
+
+def _overview_dir(args, flight: Path, workspace: Path) -> Path | None:
+    if getattr(args, "overviews", None):
+        path = Path(args.overviews).expanduser().resolve()
+        if not path.is_dir():
+            raise VizError("III_VIZ_OVERVIEWS_NOT_FOUND", f"{path} is not a directory")
+        return path
+    profile = _read_yaml(flight / "flight.yaml").get("profile") or _profile_from_path(flight) or "real"
+    for candidate in (flight / "overviews", flight.parent.parent / "overviews",
+                      workspace / "flight-data" / str(profile) / "overviews"):
+        if (candidate / "powerline_overview.yaml").is_file() or (candidate / "pylon_overview.yaml").is_file():
+            return candidate
+    return None
+
+
+def play(args: argparse.Namespace, *, runner: Runner = _run, popen=subprocess.Popen,
+         interactive: bool | None = None, tui_runner=None) -> CommandResult:
+    """Replay a pulled flight: one bag folder per session, TUI-controlled on a terminal."""
+    from . import viz_replay
+
     env = _env(args)
     progress = getattr(args, "_iii_progress_stream", None)
+    if interactive is None:
+        # The CLI captures stdout; the UI draws on the progress stream (the terminal's stderr).
+        stdin = sys.__stdin__
+        interactive = bool(not getattr(args, "no_tui", False) and progress is not None and stdin is not None
+                           and stdin.isatty() and hasattr(progress, "isatty") and progress.isatty())
     try:
-        workspace, module, profile = _ground_setup("play", args.viz_profile, env)
+        workspace = _workspace(env)
+        if workspace is None:
+            raise VizError("III_VIZ_NO_WORKSPACE", "no III checkout found (run inside it or install the GC from it)")
+        module = _profiles_module(workspace)
+        view_topics, rviz_file, view_name = _replay_view(module, workspace, getattr(args, "viz_profile", None))
         domain = module.playback_domain_id(env)
+        mount = mount_root(workspace)
         flight = resolve_flight(args.flight, workspace)
         folders, notes = bag_folders(flight)
         if getattr(args, "bag", None):
             folders = [folder for folder in folders if folder.name == args.bag]
             if not folders:
                 raise VizError("III_VIZ_BAG_NOT_FOUND", f"{flight} has no usable bag folder {args.bag!r}")
+        wanted = list(view_topics) + list(viz_replay.GROUND_LAYER_TOPICS)
         bags = []
         for folder in folders:
-            topics = [name for name in profile.topic_names if name in set(bag_topics(folder))]
+            present = set(bag_topics(folder))
+            topics = [name for name in wanted if name in present]
             if topics:
-                bags.append((container_path(workspace, folder), topics))
+                bags.append((folder, topics))
             else:
-                notes.append(f"{folder.name}: none of the {profile.name} topics")
+                notes.append(f"{folder.name}: none of the {view_name} topics")
         if not bags:
             raise VizError("III_VIZ_NOTHING_TO_PLAY",
-                           f"no bag of {flight} holds {profile.name} topics" + (f" ({'; '.join(notes)})" if notes else ""))
-        container = container_id(workspace, runner)
-        log = None
-        if not getattr(args, "no_rviz", False):
-            x_env = _x_environment(workspace, env)
-            log = launch_rviz(
-                container, container_path(workspace, profile.rviz), profile.name, x_env,
-                domain=domain, discovery="LOCALHOST", peer=None, sim_time=True, runner=runner,
-            )
+                           f"no bag of {flight} holds {view_name} topics" + (f" ({'; '.join(notes)})" if notes else ""))
+        if interactive:
+            if len(bags) > 1:
+                notes.append("one bag folder per session: playing " + bags[0][0].name + "; others: "
+                             + ", ".join(folder.name for folder, _ in bags[1:]) + " (--bag)")
+            bags = bags[:1]
+        flight_dir = flight if (flight / "flight.yaml").is_file() else flight.parent
+        flight_profile = str(_read_yaml(flight_dir / "flight.yaml").get("profile") or _profile_from_path(flight_dir))
+        site = None if getattr(args, "no_truth", False) else Path(getattr(args, "site", None) or
+                                                                  workspace / viz_replay.SITE_RELATIVE)
+        if site is not None and not site.is_file():
+            notes.append(f"no site file {site}: the true structure is not shown")
+            site = None
+        overview_dir = _overview_dir(args, flight_dir, workspace)
+        # Everything the session reads must be inside the mounted checkout.
+        inside = {
+            "bags": [container_path(mount, folder) for folder, _ in bags],
+            "session": container_path(mount, workspace / viz_replay.SESSION_RELATIVE),
+            "rviz": container_path(mount, rviz_file),
+            "site": container_path(mount, site) if site else "",
+            "overviews": container_path(mount, overview_dir) if overview_dir else "",
+        }
+        container = container_id(mount, runner)
+        rviz = not getattr(args, "no_rviz", False)
+        x_env = _x_environment(mount, env) if rviz else {}
+        if rviz and not interactive:
+            # Headless playback: RViz detached, so it stays open when playback ends.
+            launch_rviz(container, container_path(mount, rviz_file), view_name, x_env,
+                        domain=domain, discovery="LOCALHOST", peer=None, sim_time=True, runner=runner)
     except VizError as exc:
         return _failure("play", exc)
 
@@ -868,52 +972,82 @@ def play(args: argparse.Namespace, *, runner: Runner = _run, popen=subprocess.Po
             progress.write(text + "\n")
             progress.flush()
 
-    say(f"Replaying {flight} ({len(bags)} bag folder(s), profile {profile.name}) into local domain {domain}")
+    bag_start, duration = viz_replay.bag_window(bags[0][0])
+    events = viz_replay.timeline_events(flight_dir, bag_start, duration)
+    say(f"Replaying {flight} ({view_name} view) into local domain {domain}")
     for note in notes:
-        say(f"  skipped {note}")
-    script = _ros_exports(domain, "LOCALHOST", None) + play_script(
-        bags, rate=float(getattr(args, "rate", 1.0) or 1.0), loop=bool(getattr(args, "loop", False)),
-        delay=float(getattr(args, "delay", 3.0)),
-    )
-    command = _exec(container, script, {}, interactive=True)
-    process = popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        say(f"  note: {note}")
+    if site is not None:
+        say(f"  true structure: {site}" + (f" (profile {flight_profile})" if flight_profile else ""))
+    say(f"  stored overviews: {overview_dir or 'none found (--overviews DIR)'}")
+    if events:
+        say("  events: " + "  ".join(f"[{i}] {e.label}" for i, e in enumerate(events[:9], start=1)))
     output: list[str] = []
+    returncode = 0
     interrupted = False
-    try:
-        assert process.stdout is not None
-        for line in process.stdout:
-            output.append(line)
-            say(line.rstrip())
-        returncode = process.wait()
-    except KeyboardInterrupt:
-        interrupted = True
-        if process.stdin is not None:
-            process.stdin.close()
+    start = float(getattr(args, "start", None) or 0.0)
+    for (folder, topics), bag_path in zip(bags, inside["bags"]):
+        command = viz_replay.session_command(
+            container=container, workspace_in_container=CONTAINER_WORKSPACE, session_script=inside["session"],
+            domain=domain, bag=bag_path, topics=topics, start=start,
+            end=getattr(args, "end", None), rate=float(getattr(args, "rate", 1.0) or 1.0),
+            loop=bool(getattr(args, "loop", False)), delay=float(getattr(args, "delay", 3.0) or 0.0),
+            interactive=interactive, rviz=inside["rviz"] if rviz and interactive else "",
+            site=inside["site"], profile=flight_profile, overview_dir=inside["overviews"],
+            datum=str(getattr(args, "datum_offset", None) or "auto"), x_env=x_env if interactive else {},
+        )
+        process = popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                        bufsize=1)
+        if interactive:
+            say(viz_replay.KEY_HELP)
+            if tui_runner is None:
+                returncode = viz_replay.run_tui(process, viz_replay.PlaybackTui(events), out=progress,
+                                                stdin=sys.__stdin__)
+            else:
+                returncode = tui_runner(process, viz_replay.PlaybackTui(events))
+            break
         try:
-            returncode = process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
+            assert process.stdout is not None
+            for line in process.stdout:
+                output.append(line)
+                if not line.startswith("STATUS "):
+                    say(line.rstrip())
             returncode = process.wait()
-    finally:
-        if process.stdin is not None and not process.stdin.closed:
-            process.stdin.close()
-    payload = {"flight": str(flight), "profile": profile.name, "domain": domain,
-               "bags": [path for path, _ in bags], "rviz_log": log, "skipped": notes}
-    display = "".join(output[-40:]) if progress is None else ""
+        except KeyboardInterrupt:
+            interrupted = True
+            if process.stdin is not None:
+                process.stdin.close()
+            try:
+                returncode = process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                returncode = process.wait()
+            break
+        finally:
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
+        if returncode:
+            break
+    payload = {"flight": str(flight), "profile": view_name, "domain": domain,
+               "bags": [str(folder) for folder, _ in bags], "skipped": notes,
+               "site": str(site) if site else None, "overviews": str(overview_dir) if overview_dir else None,
+               "events": [e.__dict__ for e in events]}
+    display = "".join(line for line in output[-40:] if not line.startswith("STATUS ")) if progress is None else ""
     if interrupted or returncode == 130:
         return _result("play", Outcome.INTERRUPTED, "III_VIZ_PLAY_INTERRUPTED", "Playback stopped.",
-                       display=display, payload=payload, terminal="Stopped by the operator; RViz stays open.")
+                       display=display, payload=payload, terminal="Stopped by the operator.")
     if returncode:
         return _result("play", Outcome.FAILED, "III_VIZ_PLAY_FAILED",
                        f"Playback failed with status {returncode}.", display=display, payload=payload,
-                       findings=(Finding("III_VIZ_PLAY_FAILED", "see the player's output"),),
+                       findings=(Finding("III_VIZ_PLAY_FAILED", "see the session's output and /tmp/iii-viz/replay/logs "
+                                         "in the devcontainer"),),
                        terminal="Check the bag with ros2 bag info.")
-    findings = tuple(Finding("III_VIZ_BAG_SKIPPED", note, severity="warning") for note in notes)
-    return _result(
-        "play", Outcome.WARNING if notes else Outcome.SUCCESS, "III_VIZ_PLAYED",
-        f"Replayed {len(bags)} bag folder(s) of {flight.name}" + ("; RViz stays open." if log else "."),
-        display=display, findings=findings, payload=payload, terminal="Playback finished.",
-    )
+    findings = tuple(Finding("III_VIZ_BAG_SKIPPED", note, severity="warning") for note in notes
+                     if note.endswith("missing") or "metadata.yaml" in note)
+    summary = (f"Replayed {len(bags)} bag folder(s) of {flight.name}"
+               + ("; quit." if interactive else ("; RViz stays open." if rviz else ".")))
+    return _result("play", Outcome.WARNING if findings else Outcome.SUCCESS, "III_VIZ_PLAYED", summary,
+                   display=display, findings=findings, payload=payload, terminal="Playback finished.")
 
 
 # ---------------------------------------------------------------- parser
@@ -952,16 +1086,35 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     open_parser.set_defaults(func=open_, _iii_mutating=False)
 
     play_parser = subparsers.add_parser(
-        "play", help="replay a pulled flight's bags locally with a profile's RViz view (no network)"
+        "play",
+        help="replay a pulled flight locally (no network): RViz with the perception layers, the true structure "
+             "and the stored overviews; a terminal UI controls playback",
     )
     play_parser.add_argument("flight", help="flight id, `latest`, or a flight or bag folder in the checkout")
-    play_parser.add_argument("--profile", dest="viz_profile", required=True, help="flight, perception or powerline")
+    play_parser.add_argument(
+        "--profile", dest="viz_profile", default=None,
+        help="only this visualization profile's topics and RViz view (flight, perception or powerline); "
+             "default: every profile's topics with the replay view",
+    )
     play_parser.add_argument("--rate", type=float, default=1.0, help="playback rate (default 1.0)")
-    play_parser.add_argument("--loop", action="store_true", help="replay each bag folder in a loop")
+    play_parser.add_argument("--loop", action="store_true", help="replay in a loop")
+    play_parser.add_argument("--start", type=float, default=0.0, help="start, seconds into the bag (default 0)")
+    play_parser.add_argument("--end", type=float, default=None, help="end, seconds into the bag (default: its end)")
     play_parser.add_argument(
         "--delay", type=float, default=3.0,
-        help="seconds to wait before each bag folder so RViz discovers the player (default 3)",
+        help="seconds to wait before playback starts so that RViz discovers the player (default 3)",
     )
     play_parser.add_argument("--bag", default=None, help="only this bag folder of the flight (e.g. rosbag_2)")
     play_parser.add_argument("--no-rviz", action="store_true", help="replay only; do not open RViz")
+    play_parser.add_argument("--no-tui", action="store_true",
+                             help="no terminal UI: play once to the end (also when not on a terminal)")
+    play_parser.add_argument("--site", default=None,
+                             help="site file of the true structure (default deployment/sites/hca/powerline_truth.yaml)")
+    play_parser.add_argument("--no-truth", action="store_true", help="do not show the true structure")
+    play_parser.add_argument("--overviews", default=None,
+                             help="directory with stored powerline_overview.yaml / pylon_overview.yaml "
+                                  "(default: <flight>/overviews or flight-data/<profile>/overviews)")
+    play_parser.add_argument("--datum-offset", default="auto",
+                             help="metres added to the site's altitudes, or `auto` (from the aircraft on the "
+                                  "ground before takeoff; default)")
     play_parser.set_defaults(func=play, _iii_mutating=False)
