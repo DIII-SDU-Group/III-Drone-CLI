@@ -93,8 +93,11 @@ def _remote_followed(args, command_id: str, parameters: dict | None = None) -> d
 
     try:
         client = _remote_runtime_client()
+        fetch = getattr(client, "lifecycle_progress", None)
+        if not callable(fetch):
+            return client.command(command_id, parameters or {})
         request_id = f"cli-{uuid4()}"
-        with following(client.lifecycle_progress, request_id, _progress_stream(args)):
+        with following(fetch, request_id, _progress_stream(args)):
             return client.command(command_id, parameters or {}, request_id=request_id)
     except RuntimeApiError as exc:
         print(f"Runtime API error: {exc}")

@@ -169,3 +169,36 @@ def test_remote_logs_use_runtime_api_tail(monkeypatch, capsys):
     assert exc_info.value.code == 0
     assert fake.log_tails == [("daemon", 200)]
     assert "[daemon] one" in capsys.readouterr().out
+
+
+def test_a_remote_lifecycle_command_follows_its_operation_through_the_runtime_api(monkeypatch):
+    import io
+
+    system = _load_remote_system(monkeypatch)
+
+    class _ProgressClient(_FakeRuntimeClient):
+        def __init__(self):
+            super().__init__()
+            self.request_ids = []
+
+        def command(self, command_id, parameters=None, *, request_id=None):
+            self.request_ids.append(request_id)
+            return super().command(command_id, parameters)
+
+        def lifecycle_progress(self, operation_id=None, *, since=0, wait_sec=0.0):
+            return {"operation": {"id": operation_id, "title": "Restart (warm)", "state": "succeeded",
+                                  "source": "cli", "elapsed_s": 4.0,
+                                  "steps": [{"id": "Start/tf", "label": "tf", "phase": "Start", "state": "done",
+                                             "detail": "active", "elapsed_s": 0.5}]},
+                    "events": [{"seq": 3}], "seq": 3}
+
+    client = _ProgressClient()
+    monkeypatch.setattr(system, "_remote_runtime_client", lambda: client)
+    stream = io.StringIO()
+    args = SimpleNamespace(cold=False, select_nodes=[], include_dependencies=False, _iii_progress_stream=stream)
+    with pytest.raises(SystemExit) as exc_info:
+        system.restart(args)
+    assert exc_info.value.code == 0
+    assert client.request_ids[0].startswith("cli-")
+    assert "Start: tf - done: active (0.5 s)" in stream.getvalue()
+    assert "Restart (warm) succeeded in 4.0 s." in stream.getvalue()
