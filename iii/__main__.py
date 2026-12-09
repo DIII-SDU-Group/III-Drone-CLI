@@ -64,6 +64,8 @@ PROGRESS_STREAM_COMMANDS = {
     ("deploy", "build"),
     ("deploy", "missions"),
     ("host", "provision"),
+    ("host", "set"),
+    ("host", "clear"),
     ("host", "image", "write"),
     ("opti-track", "calibrate"),
     ("flight-data", "pull"),

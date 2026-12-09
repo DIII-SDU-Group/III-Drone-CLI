@@ -33,8 +33,42 @@ from typing import Any, Mapping, Sequence
 from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outcome
 
 
-SCHEMA = "iii.stored-host/v1"
-FILE_NAME = "host.json"
+def _load_shared():
+    """``iii_drone_contracts.stored_host`` without importing the Contracts package.
+
+    The module is standard-library only; the package needs pydantic, which the
+    Pi's system Python, where this CLI also runs, does not have.
+    """
+
+    import importlib.util
+    import sys
+
+    name = "iii_drone_contracts.stored_host"
+    if name in sys.modules:
+        return sys.modules[name]
+    relative = Path("iii_drone_contracts") / "stored_host.py"
+    candidates = [Path(entry or ".") / relative for entry in sys.path]
+    # A source checkout: src/III-Drone-Contracts beside tools/III-Drone-CLI.
+    candidates.append(Path(__file__).resolve().parents[3] / "src" / "III-Drone-Contracts" / relative)
+    file = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if file is None:
+        raise ImportError(
+            "iii_drone_contracts/stored_host.py (src/III-Drone-Contracts) is not on the Python path"
+        )
+    spec = importlib.util.spec_from_file_location(name, file)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_shared = _load_shared()
+
+
+# The file format and its reader are shared with the ground-control GUI and the
+# HIL workstation tools (iii_drone_contracts.stored_host).
+SCHEMA = _shared.SCHEMA
+FILE_NAME = _shared.FILE_NAME
 SOURCE_OPTION = "--host"
 SOURCE_STORED = "stored"
 SOURCE_NONE = "none"
@@ -42,8 +76,7 @@ HOST_SOURCE = "III_HOST_SOURCE"
 HOST_NOT_SET = "III_HOST_NOT_SET"
 
 
-class StoredHostError(ValueError):
-    """A host that cannot be stored or a stored host file that cannot be read."""
+StoredHostError = _shared.StoredHostError
 
 
 def _default_config_home() -> Path:
@@ -53,16 +86,7 @@ def _default_config_home() -> Path:
 def path(environment: Mapping[str, str] | None = None) -> Path:
     """Where this computer stores its default host."""
 
-    env = os.environ if environment is None else environment
-    explicit = env.get("III_STORED_HOST_FILE")
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = env.get("XDG_CONFIG_HOME")
-    if xdg:
-        return Path(xdg).expanduser() / "iii" / FILE_NAME
-    home = env.get("HOME")
-    base = Path(home).expanduser() / ".config" if home else _default_config_home()
-    return base / "iii" / FILE_NAME
+    return _shared.path(environment, default_config_home=_default_config_home())
 
 
 def shown_path(file: Path) -> str:
@@ -75,15 +99,7 @@ def shown_path(file: Path) -> str:
 def validate(host: str) -> str:
     """A hostname or IPv4 address, as ``--host`` accepts it."""
 
-    value = (host or "").strip()
-    if not value or not value[0].isalnum() or not all(
-        character.isascii() and (character.isalnum() or character in ".-")
-        for character in value
-    ):
-        raise StoredHostError(
-            f"{host!r} is not a hostname or IPv4 address (letters, digits, '.' and '-' only)."
-        )
-    return value
+    return _shared.validate(host)
 
 
 @dataclass(frozen=True)
@@ -104,29 +120,10 @@ def read(environment: Mapping[str, str] | None = None) -> StoredHost | None:
     """
 
     file = path(environment)
-    try:
-        text = file.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    record = _shared.read_record(file)
+    if record is None:
         return None
-    except OSError as exc:
-        raise StoredHostError(f"the stored host file {file} cannot be read: {exc}") from exc
-    try:
-        value = json.loads(text)
-    except ValueError as exc:
-        raise StoredHostError(
-            f"the stored host file {file} is not valid JSON ({exc}); run 'iii host set <host>' "
-            "or 'iii host clear'."
-        ) from exc
-    if not isinstance(value, dict) or value.get("schema") != SCHEMA:
-        raise StoredHostError(
-            f"the stored host file {file} has an unknown format; run 'iii host set <host>' "
-            "or 'iii host clear'."
-        )
-    try:
-        host = validate(str(value.get("host") or ""))
-    except StoredHostError as exc:
-        raise StoredHostError(f"the stored host file {file} holds an invalid host: {exc}") from exc
-    return StoredHost(host, str(value.get("set_by") or "unknown"), str(value.get("set_at") or ""), file)
+    return StoredHost(record["host"], record["set_by"], record["set_at"], file)
 
 
 def write(

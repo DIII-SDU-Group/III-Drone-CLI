@@ -196,12 +196,30 @@ def check_live_identity(environment: Mapping[str, str]) -> tuple[Finding, ...]:
     profile = pin.get(PROFILE_KEY)
     if profile not in AIRCRAFT_PROFILES:
         return ()
-    # The stored host (iii host set), else the aircraft's mDNS name.
+    # The aircraft is this computer's stored host (iii host set); without one
+    # there is no aircraft to compare with.
     try:
         stored = stored_host.read(environment)
-    except stored_host.StoredHostError:
-        stored = None
-    host = stored.host if stored is not None else "iii.local"
+    except stored_host.StoredHostError as exc:
+        return (
+            Finding(
+                PIN_UNCHECKED,
+                f"The GUI pin ({PROFILE_KEY}={profile} in {path}) was not compared with the "
+                f"aircraft: {exc}",
+                severity="info",
+            ),
+        )
+    if stored is None:
+        return (
+            Finding(
+                PIN_UNCHECKED,
+                f"The GUI pin ({PROFILE_KEY}={profile} in {path}) was not compared with an "
+                f"aircraft: no host is set on this computer ('iii host set <host>' stores the "
+                f"aircraft's host, {stored_host.path(environment)}).",
+                severity="info",
+            ),
+        )
+    host = stored.host
     port = environment.get("III_RUNTIME_API_PORT") or "8765"
     try:
         identity = _live_identity(host, port)

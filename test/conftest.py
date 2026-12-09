@@ -63,3 +63,12 @@ def _private_stored_host(monkeypatch, tmp_path):
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setattr(stored_host, "_default_config_home", lambda: tmp_path / "home-config")
+
+
+@pytest.fixture(autouse=True)
+def _no_gui_restart(monkeypatch):
+    """Never restart this computer's running ground-control GUI from a test."""
+
+    from iii import host
+
+    monkeypatch.setattr(host, "_restart_gui_for_host", lambda environment, stream: ("not_running", ""))

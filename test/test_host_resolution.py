@@ -99,7 +99,7 @@ def test_an_unresolved_name_without_a_remembered_address_is_an_actionable_error(
 
 
 def test_the_wired_name_is_resolved_and_remembered_like_any_local_name(monkeypatch):
-    assert host_resolution.DEFAULT_HOST == "iii.local"
+    assert not hasattr(host_resolution, "DEFAULT_HOST")  # no built-in default host
     assert host_resolution.WIRED_HOST == "iii-wired.local"
     _lookup(monkeypatch, [["10.42.0.15"]])
 

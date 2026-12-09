@@ -242,11 +242,16 @@ def _launcher(root: Path) -> None:
     path.write_text('#!/usr/bin/env bash\necho "launcher $*"\n')
 
 
-def _gc_args(root: Path, pin: Path, action: str) -> argparse.Namespace:
+def _gc_args(root: Path, pin: Path, action: str, *, host: str | None = "iii.local") -> argparse.Namespace:
+    from iii import stored_host
+
     environment = {
         "III_GC_INSTALL_ROOT": str(root), "PATH": "/usr/bin:/bin", "HOME": str(root),
         "III_GC_ENV_FILE": str(pin),
     }
+    if host is not None:
+        # The aircraft is this computer's stored host (iii host set).
+        stored_host.write(host, set_by="test", environment=environment)
     return argparse.Namespace(gc_action=action, _iii_environment=environment)
 
 
@@ -322,6 +327,22 @@ def test_gc_status_notes_an_unreachable_aircraft_without_failing(monkeypatch, tm
 
     assert result.outcome == Outcome.SUCCESS
     assert [(f.code, f.severity) for f in result.findings] == [("III_GC_PIN_UNCHECKED", "info")]
+
+
+def test_gc_compares_the_pin_with_the_stored_host_and_says_when_none_is_set(monkeypatch, tmp_path):
+    _launcher(tmp_path)
+    pin = _pin(tmp_path, PIN.replace("=opti_track", "=real"))
+    calls = _live(monkeypatch, REAL)
+
+    gc.lifecycle(_gc_args(tmp_path, pin, "status", host="10.42.0.15"))
+    assert calls == [("10.42.0.15", "8765")]
+
+    calls.clear()
+    (tmp_path / ".config/iii/host.json").unlink()
+    result = gc.lifecycle(_gc_args(tmp_path, pin, "status", host=None))
+    assert calls == []
+    assert [(f.code, f.severity) for f in result.findings] == [("III_GC_PIN_UNCHECKED", "info")]
+    assert "no host is set on this computer" in result.findings[0].message
 
 
 def test_gc_does_not_look_for_an_aircraft_without_an_aircraft_pin(monkeypatch, tmp_path):

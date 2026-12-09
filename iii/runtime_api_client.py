@@ -30,9 +30,19 @@ class RuntimeApiClient:
     @classmethod
     def from_env(cls, *, endpoint: str | None = None) -> "RuntimeApiClient":
         if endpoint is not None:
-            host = "localhost" if endpoint == "local" else endpoint
-            if host not in {"localhost", "iii.local"}:
-                raise RuntimeApiError("runtime endpoint is unsupported")
+            # "local": this computer's runtime; "stored": the aircraft this
+            # ground computer stores (iii host set). Never a built-in name.
+            if endpoint == "local":
+                host = "localhost"
+            elif endpoint == "stored":
+                from .stored_host import _shared as stored_host
+
+                resolution = stored_host.resolve()
+                if not resolution["host"]:
+                    raise RuntimeApiError(stored_host.describe(resolution))
+                host = resolution["host"]
+            else:
+                raise RuntimeApiError("runtime endpoint is unsupported (local or stored)")
             port = os.environ.get("III_RUNTIME_API_PORT", "8765")
             base_url = f"http://{host}:{port}"
         else:

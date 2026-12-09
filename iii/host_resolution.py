@@ -11,8 +11,9 @@ SSH host-key checking stays strict: SSH connects to the remembered address with
 known for that name. Names that are not ``.local`` (plain hostnames, IP
 addresses) are left to SSH and the operating system unchanged.
 
-The Pi answers to two names. ``iii.local`` (:data:`DEFAULT_HOST`, the default
-``--host``) is Avahi's host name on every interface the Pi has. On the
+The Pi answers to two names. ``iii.local`` is Avahi's host name on every
+interface the Pi has; it is never a default: commands take the host from
+``--host`` or the stored host (``iii host set``, :mod:`iii.stored_host`). On the
 workstation USB Ethernet cable it also publishes ``iii-wired.local``
 (:data:`WIRED_HOST`) with that link's one address, ``10.42.0.15``: pass
 ``--host iii-wired.local`` to make a command take the cable, for example while
@@ -37,7 +38,6 @@ from typing import Any, Callable, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit, urlunsplit
 
 
-DEFAULT_HOST = "iii.local"
 WIRED_HOST = "iii-wired.local"
 RECORD_SCHEMA = "iii.host-addresses/v1"
 RESOLVE_ATTEMPTS = 2

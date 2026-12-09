@@ -875,7 +875,7 @@ def test_onboard_profiles_select_supported_local_cli_mode(tmp_path):
                 "III_HIL_ONBOARD_RUNTIME_ENV": str(fake_hil_runtime_env),
                 "III_ROS_PREFIX": str(fake_ros),
             },
-            "dev|hil|hil|iii.local",
+            "dev|hil|hil|127.0.0.1",  # onboard: this host, never a built-in name
         ),
         (
             "setup_real.bash",
@@ -1238,7 +1238,14 @@ def test_routed_output_reaches_a_real_terminal(tmp_path):
     completed = subprocess.run(
         [sys.executable, str(script)],
         cwd=Path(__file__).resolve().parents[1],
-        env={**os.environ, **environment, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        env={
+            **os.environ,
+            **environment,
+            # As bin/iii sets it: the CLI and the Contracts sources beside it.
+            "PYTHONPATH": os.pathsep.join(
+                (str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[3] / "src/III-Drone-Contracts"))
+            ),
+        },
         capture_output=True,
         text=True,
         timeout=60,

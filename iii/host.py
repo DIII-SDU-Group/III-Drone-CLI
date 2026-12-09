@@ -59,6 +59,7 @@ RUNTIME_ENV_TEMPLATE = "deployment/ansible/roles/runtime_control_plane/templates
 GC_PIN_RESTART_FAILED = "III_GC_PIN_RESTART_FAILED"
 STORED_HOST_UPDATED = "III_STORED_HOST_UPDATED"
 STORED_HOST_INVALID = "III_STORED_HOST_INVALID"
+GUI_HOST_UPDATED = "III_GC_HOST_UPDATED"
 
 
 class WifiInputError(ValueError):
@@ -702,7 +703,12 @@ def provision(args: argparse.Namespace) -> CommandResult:
         notes = (Finding("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", switch, severity="info"),)
     if result["returncode"] in {0, None}:
         notes += _follow_gc_pin(args, root, dry_run=dry_run, stream=stream)
-        notes += _store_provisioned_host(args, dry_run=dry_run)
+        host_notes = _store_provisioned_host(args, dry_run=dry_run)
+        notes += host_notes
+        gui_restarted = any("was restarted" in note.message for note in notes)
+        if host_notes and not dry_run and not gui_restarted:
+            follow = _gui_follows_host(getattr(args, "_iii_environment", os.environ), stream)
+            notes += (follow,) if follow is not None else ()
     boot, boot_failed = None, False
     if result["returncode"] == 0 and not dry_run and switch is None:
         # The restarted daemon boots III by itself (auto-boot, never the stack).
@@ -770,6 +776,28 @@ def _store_provisioned_host(args: argparse.Namespace, *, dry_run: bool) -> tuple
     )
 
 
+def _restart_gui_for_host(environment: Mapping[str, str], stream: TextIO | None) -> tuple[str, str]:
+    """Restart a running GUI so that it acts on the new stored host."""
+
+    return gc.restart_if_running(environment, stream)
+
+
+def _gui_follows_host(environment: Mapping[str, str], stream: TextIO | None) -> Finding | None:
+    """The ground-control GUI reads the stored host when it starts: restart a running one."""
+
+    status, detail = _restart_gui_for_host(environment, stream)
+    if status == "restarted":
+        return Finding(GUI_HOST_UPDATED, "The running ground-control GUI was restarted to use it.", severity="info")
+    if status in {"failed", "not_installed"}:
+        return Finding(
+            GUI_HOST_UPDATED,
+            f"The running ground-control GUI still uses the previous host and could not be "
+            f"restarted ({detail}); run 'iii gc restart'.",
+            severity="warning",
+        )
+    return None
+
+
 def _selection_message() -> str:
     return (
         "Commands without --host act on this host; --host overrides it for one command. "
@@ -790,16 +818,19 @@ def set_host(args: argparse.Namespace) -> CommandResult:
             findings=(Finding(STORED_HOST_INVALID, str(exc), field="host"),),
             next_actions=(NextAction(("iii", "host", "set", "--help"), "Review the host argument."),),
         )
+    unchanged = previous is not None and previous.host == stored.host
     change = (
-        "unchanged" if previous is not None and previous.host == stored.host
+        "unchanged" if unchanged
         else f"was {previous.host}" if previous is not None else "none was stored"
     )
+    follow = None if unchanged else _gui_follows_host(environment, getattr(args, "_iii_progress_stream", None))
     return CommandResult(
         command="iii host set",
-        outcome=Outcome.SUCCESS,
+        outcome=Outcome.WARNING if follow is not None and follow.severity == "warning" else Outcome.SUCCESS,
         summary=f"This computer's host is now {stored.host} ({change}).",
         code=STORED_HOST_UPDATED,
         target=stored.host,
+        findings=(follow,) if follow is not None else (),
         payload_schema=stored_host.SCHEMA,
         payload={
             **stored.as_dict(),
@@ -878,9 +909,14 @@ def clear_host(args: argparse.Namespace) -> CommandResult:
             findings=(Finding(STORED_HOST_INVALID, str(exc)),),
             terminal_reason="The stored host file could not be removed.",
         )
+    follow = (
+        None if previous is None
+        else _gui_follows_host(environment, getattr(args, "_iii_progress_stream", None))
+    )
     return CommandResult(
         command="iii host clear",
-        outcome=Outcome.SUCCESS,
+        outcome=Outcome.WARNING if follow is not None and follow.severity == "warning" else Outcome.SUCCESS,
+        findings=(follow,) if follow is not None else (),
         summary=(
             f"Cleared this computer's host (was {previous.host})."
             if previous is not None

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from iii.runtime_api_client import RuntimeApiClient
+import pytest
+
+from iii.runtime_api_client import RuntimeApiClient, RuntimeApiError
 
 
 def test_configuration_mirror_transport_uses_cli_endpoints(
@@ -59,11 +61,18 @@ def test_runtime_api_client_default_timeout_allows_lifecycle_operations(monkeypa
 def test_explicit_target_endpoint_overrides_ambient_runtime_url(monkeypatch):
     monkeypatch.setenv("III_RUNTIME_API_URL", "http://localhost:8765")
 
-    aircraft = RuntimeApiClient.from_env(endpoint="iii.local")
-    simulation = RuntimeApiClient.from_env(endpoint="local")
+    from iii import stored_host
 
-    assert aircraft.base_url == "http://iii.local:8765"
+    simulation = RuntimeApiClient.from_env(endpoint="local")
     assert simulation.base_url == "http://localhost:8765"
+    # The aircraft is the stored host (iii host set), never a built-in name.
+    with pytest.raises(RuntimeApiError, match="no host is set"):
+        RuntimeApiClient.from_env(endpoint="stored")
+    stored_host.write("10.42.0.15", set_by="test")
+    aircraft = RuntimeApiClient.from_env(endpoint="stored")
+    assert aircraft.base_url == "http://10.42.0.15:8765"
+    with pytest.raises(RuntimeApiError, match="unsupported"):
+        RuntimeApiClient.from_env(endpoint="iii.local")
 
 
 def test_identity_and_vehicle_status_use_expected_read_only_endpoints(monkeypatch):
