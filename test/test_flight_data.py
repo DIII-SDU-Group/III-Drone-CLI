@@ -68,16 +68,20 @@ def _write(root, flight):
 class _Api:
     """The Runtime API's flight data endpoints: a download request and the status that follows it."""
 
-    def __init__(self, reply=None, states=()):
+    def __init__(self, reply=None, states=(), *, profile="opti_track", last_listed_at=None):
         self.requests = []
         self.reply = reply or {"ok": True, "result": {"request": None, "detail": "nothing on PX4"}}
         self.states = list(states)
+        # Before the request: the daemon's profile and last listing (the pull reads them first).
+        self.before = {"profile": profile, "px4_log": {"last_listed_at": last_listed_at}}
 
     def flight_data_px4_download(self, flights):
         self.requests.append(list(flights))
         return self.reply
 
     def flight_data_status(self):
+        if not self.requests:
+            return self.before
         return self.states.pop(0) if len(self.states) > 1 else (self.states[0] if self.states else {})
 
 
@@ -644,6 +648,100 @@ def test_a_pull_right_after_a_cut_asks_for_the_log_not_listed_yet(monkeypatch, t
     assert api.requests == [[flight.id]]
 
 
+def _profile_flight(root, profile, fid, *, px4_state="on_px4"):
+    flight = _complete_flight(root, fid, px4_state=px4_state)
+    return Flight(path=f"{profile}/{fid[:10]}/{fid}", open=False, files=flight.files, size=flight.size,
+                  partial=False, meta=flight.meta)
+
+
+def test_pull_all_requests_only_the_daemons_profile_and_reports_the_others_as_skipped(monkeypatch, tmp_path):
+    # 2026-12-09: the Pi provisioned for real still holds the OptiTrack lab's flights of 2026-12-07.
+    lab = _profile_flight(tmp_path / "host", "opti_track", "2026-12-07_15-45-18Z")
+    field_flight = _profile_flight(tmp_path / "host", "real", "2026-12-08_15-18-05Z")
+    done = {"px4_log": {"state": "idle", "request": {"id": "9-1", "state": "done", "done": 1, "total": 1,
+                                                     "detail": "1 PX4 log(s) pulled"}}}
+    api = _Api({"ok": True, "result": {"request": {"id": "9-1", "state": "queued"}}}, [done], profile="real")
+    copied = _fake_host(monkeypatch, [lab, field_flight], api)
+
+    result = fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None)
+
+    assert api.requests == [[field_flight.id]]  # never the other profile's flight
+    assert copied == [lab.path, field_flight.path]  # both are copied
+    report = {(line["flight"], line["part"]): line for line in result.payload["report"]}
+    lab_line = report[(lab.id, "PX4 log")]
+    assert lab_line["result"] == "WARN"
+    assert lab_line["text"] == ("2026-12-02_10-00-05Z.ulg on PX4 (0.0 MB), not downloaded: a flight of the opti_track "
+                                "profile; the runtime host runs real and downloads only real flights' PX4 logs")
+    skipped = [f for f in result.findings if f.code == "III_FLIGHT_DATA_PX4_LOGS_SKIPPED"]
+    assert len(skipped) == 1 and "1 PX4 log of 1 flight (2026-12-07_15-45-18Z) stay on PX4" in skipped[0].message
+    assert "'iii host provision --profile opti_track'" in skipped[0].message
+    assert result.payload["px4_download"]["skipped"] == {lab.path: lab_line["text"].split("not downloaded: ")[1]}
+    # The pull goes on: the other flight's copy is noted as pulled like any other.
+    assert set(result.payload["marked_pulled"]) == {lab.path, field_flight.path}
+
+
+def test_pull_since_and_latest_skip_other_profiles_too(monkeypatch, tmp_path):
+    lab = _profile_flight(tmp_path / "host", "opti_track", "2026-12-07_16-07-55Z")
+    api = _Api(profile="real")
+    _fake_host(monkeypatch, [lab], api)
+    for selection in ({"since": "2026-12-07"}, {"latest": True}, {"name": [lab.id]}):
+        result = fdc.pull(_args(tmp_path, **selection), sleep=lambda s: None)
+        assert api.requests == [], selection  # nothing the daemon can serve: no request at all
+        assert result.outcome is Outcome.WARNING
+        assert "not downloaded: a flight of the opti_track profile" in result.render_human()
+        # No vehicle-state advice: the aircraft's state is not why.
+        assert not any("disarmed" in action.reason for action in result.next_actions)
+        assert "disarmed" not in result.render_human()
+
+
+def test_the_daemons_per_flight_skips_reach_the_report(monkeypatch, tmp_path):
+    # The daemon's profile not readable: everything is asked for and the daemon skips what it cannot serve.
+    lab = _profile_flight(tmp_path / "host", "opti_track", "2026-12-07_15-45-18Z")
+    gone = _profile_flight(tmp_path / "host", "real", "2026-12-08_15-18-05Z")
+    api = _Api({"ok": True, "result": {"request": None, "detail": "nothing", "skipped": [
+        {"flight_id": lab.id, "reason": "other_profile", "profile": "opti_track",
+         "detail": "a flight of the opti_track profile; this host runs real and downloads only real flights' PX4 logs"},
+        {"flight_id": gone.id, "reason": "unknown", "detail": f"no flight {gone.id} on this host"}]}},
+        profile="")
+    _fake_host(monkeypatch, [lab, gone], api)
+
+    result = fdc.pull(_args(tmp_path), sleep=lambda s: None)
+
+    assert api.requests == [[lab.id, gone.id]]
+    report = {(line["flight"], line["part"]): line["text"] for line in result.payload["report"]}
+    assert report[(gone.id, "PX4 log")].endswith(f"not downloaded: no flight {gone.id} on this host")
+    assert "this host runs real" in report[(lab.id, "PX4 log")]
+
+
+def test_a_gate_refusal_names_its_own_reason(monkeypatch, tmp_path):
+    flight = _profile_flight(tmp_path / "host", "real", "2026-12-08_15-18-05Z")
+    for error, hint in (("the PX4 link is not connected", "PX4 link is connected"),
+                        ("waiting for the onboard clock to synchronize", "onboard clock is synchronized"),
+                        ("the aircraft is not landed (in air)", "disarmed and landed")):
+        api = _Api({"ok": False, "code": "PX4_LOG_DOWNLOAD_REFUSED", "error": error}, profile="real")
+        copied = _fake_host(monkeypatch, [flight], api)
+        result = fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None)
+        assert result.outcome is Outcome.REJECTED and copied == []
+        assert result.summary == f"PX4 log download refused: {error}. Nothing was pulled."
+        assert [f.message for f in result.findings] == [f"the runtime host refused the whole download: {error}"]
+        assert hint in result.next_actions[0].reason
+        assert "disarmed" not in result.findings[0].message or "landed" in error
+
+
+def test_a_flight_cut_before_the_last_listing_is_not_waited_for(monkeypatch, tmp_path):
+    old = _profile_flight(tmp_path / "host", "real", "2026-10-12_07-39-20Z", px4_state="pulled")
+    old.meta["px4_logs"] = []
+    assert old.px4_listing_pending
+    api = _Api(profile="real", last_listed_at="2026-12-09T09:15:00Z")
+    _fake_host(monkeypatch, [old], api)
+    fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None)
+    assert api.requests == []  # listed since it ended: no PX4 log to wait for
+    api = _Api(profile="real", last_listed_at="2026-10-12T07:00:00Z")
+    _fake_host(monkeypatch, [old], api)
+    fdc.pull(_args(tmp_path, all=True), sleep=lambda s: None)
+    assert api.requests == [[old.id]]
+
+
 def test_the_report_warns_about_cut_off_missing_and_on_px4(tmp_path):
     flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z", px4_state="missing", cut_off=True)
     lines = fdc.flight_report(flight, tmp_path / flight.path, ["/tf", "/mission/status", "/fmu/out/vehicle_status_v1"])
@@ -727,6 +825,8 @@ class _NamedApi:
         return self.reply
 
     def flight_data_status(self):
+        if not self.requests:
+            return {"profile": "real", "px4_log": {}}
         return self.states.pop(0) if len(self.states) > 1 else (self.states[0] if self.states else {})
 
 

@@ -13,7 +13,11 @@ them, and each flight names its log(s) ``on_px4``. ``pull`` first has the
 daemon download the selected flights' logs onto the runtime host (refused
 unless the aircraft is disarmed and landed; III's PX4 arming check refuses
 arming meanwhile), then copies the flights here and ends with a report: the
-rosbag, the III logs and each PX4 log of every flight, OK or WARN.
+rosbag, the III logs and each PX4 log of every flight, OK or WARN. The daemon
+downloads only into its own profile's flights: the PX4 logs of another
+profile's flights (an OptiTrack session on a Pi now provisioned for ``real``)
+are not requested and are reported as not downloaded, with the reason; the
+flights themselves are copied all the same.
 
 A PX4 log that ended outside every flight (a pilot-only flight while III was
 not booted) is pulled only by name: ``pull --px4-log latest|latest-flown|<id>|
@@ -385,6 +389,16 @@ class Flight:
         it in the flight a few seconds later (after PX4 lists it as closed).
         """
         return self.meta.get("end_reason") == "cut" and not self.px4_logs
+
+    def px4_listing_pending_since(self, last_listed: datetime | None) -> bool:
+        """``px4_listing_pending``, unless the daemon has listed PX4's logs since the flight ended.
+
+        A flight that ended before the daemon's last listing (``px4_log.last_listed_at``)
+        and still has no PX4 log has none to wait for (a cut long ago).
+        """
+        if not self.px4_listing_pending:
+            return False
+        return last_listed is None or self.ended is None or self.ended >= last_listed
 
     def length(self, now: float) -> float | None:
         if self.started is None:
@@ -1209,6 +1223,9 @@ class Px4Download:
     request: dict[str, Any] | None = None
     # The daemon's refusal code (PX4_LOG_ARMING_CHECK_NOT_RUNNING, PX4_LOG_SELECTION_FAILED, ...).
     code: str | None = None
+    # The selected flights whose PX4 logs were not requested or the daemon
+    # skipped: {flight path: why} (another profile's flight, no such flight).
+    skipped: dict[str, str] = field(default_factory=dict)
 
 
 # Refusals that need III booted and started: its PX4 arming check holds the
@@ -1310,43 +1327,93 @@ def follow_px4_request(api: RuntimeApiClient, request: dict[str, Any], progress:
         return Px4Download("interrupted", "interrupted", request)
 
 
+def daemon_px4_state(args: argparse.Namespace, api: RuntimeApiClient) -> tuple[str, datetime | None]:
+    """The daemon's runtime profile (its PX4 logs are the only ones it downloads) and its last PX4 log listing.
+
+    From its flight data status; the profile falls back to ``--runtime-target``
+    (or "" when neither is known: the daemon then skips what it cannot serve).
+    """
+    try:
+        state = api.flight_data_status()
+    except (RuntimeApiError, OSError, ValueError):
+        state = {}
+    state = state if isinstance(state, dict) else {}
+    profile = str(state.get("profile") or flight_data.runtime_target(args) or "")
+    return profile, parse_time((state.get("px4_log") or {}).get("last_listed_at"))
+
+
+def _other_profile_reason(profile: str, flight: Flight) -> str:
+    return (f"a flight of the {flight.profile} profile; the runtime host runs {profile} and downloads only "
+            f"{profile} flights' PX4 logs")
+
+
 def download_px4_logs(args: argparse.Namespace, flights: Sequence[Flight], progress: Progress, *,
                       selectors: Sequence[dict[str, Any]] = (),
                       clock: Callable[[], float] = time.monotonic,
                       sleep: Callable[[float], None] = time.sleep) -> Px4Download:
-    """Have the daemon download the flights' PX4 logs still on PX4 and the PX4 logs named, and follow it."""
+    """Have the daemon download the flights' PX4 logs still on PX4 and the PX4 logs named, and follow it.
+
+    Only the flights of the daemon's profile are requested: the daemon
+    downloads into its own profile's flights. The others' PX4 logs stay on
+    PX4 and are reported as skipped with the reason (``Px4Download.skipped``).
+    """
+    candidates = [f for f in flights if not f.pseudo and (f.px4_on_px4 or f.px4_listing_pending)]
+    if not candidates and not selectors:
+        return Px4Download("none")
+    api = _api(args)
+    profile, last_listed = daemon_px4_state(args, api)
+    ours = [f for f in candidates if not profile or f.profile == profile]
+    skipped = {f.path: _other_profile_reason(profile, f) for f in candidates if f not in ours and f.px4_on_px4}
     # A flight cut moments ago has no PX4 log noted yet: the daemon lists PX4
     # first, notes it and downloads it with the others.
-    wanted = [f.id for f in flights if not f.pseudo and (f.px4_on_px4 or f.px4_listing_pending)]
+    served = [f for f in ours if f.px4_on_px4 or f.px4_listing_pending_since(last_listed)]
+    if skipped:
+        others = [f for f in candidates if f.path in skipped]
+        progress.line(f"Not downloading {_plural(sum(len(f.px4_on_px4) for f in others), 'PX4 log')} of "
+                      f"{_plural(len(others), 'flight')} of "
+                      f"{', '.join(sorted({f.profile for f in others}))}: {flight_data.where(args)} runs {profile} "
+                      f"and downloads only {profile} flights' PX4 logs.")
+    wanted = [f.id for f in served]
     if not wanted and not selectors:
-        return Px4Download("none")
+        return Px4Download("none", skipped=skipped)
     if getattr(args, "skip_px4_download", False):
-        return Px4Download("skipped", "--skip-px4-download: the PX4 logs stay on PX4")
-    count = sum(len(f.px4_on_px4) for f in flights if f.id in wanted)
-    pending = sum(1 for f in flights if f.id in wanted and f.px4_listing_pending)
+        return Px4Download("skipped", "--skip-px4-download: the PX4 logs stay on PX4", skipped=skipped)
+    count = sum(len(f.px4_on_px4) for f in served)
+    pending = sum(1 for f in served if not f.px4_on_px4)
     parts = []
     if count:
-        parts.append(f"{_plural(count, 'PX4 log')} of {_plural(len(wanted) - pending, 'flight')}")
+        parts.append(f"{_plural(count, 'PX4 log')} of {_plural(len(served) - pending, 'flight')}")
     if pending:
         parts.append(f"the PX4 log of {_plural(pending, 'flight')} that just ended")
     if selectors:
         parts.append(f"the PX4 log(s) named ({_selector_text(selectors)})")
     progress.line(f"Downloading {' and '.join(parts)} from PX4 onto {flight_data.where(args)} "
                   "(arming is refused meanwhile).")
-    api = _api(args)
     try:
         reply = (api.flight_data_px4_download(wanted, px4_logs=list(selectors)) if selectors
                  else api.flight_data_px4_download(wanted))
     except (RuntimeApiError, OSError, ValueError) as exc:
-        return Px4Download("unavailable", f"the Runtime API could not be asked to download the PX4 logs: {exc}")
+        return Px4Download("unavailable", f"the Runtime API could not be asked to download the PX4 logs: {exc}",
+                           skipped=skipped)
     if not isinstance(reply, dict) or not reply.get("ok"):
         error = (reply or {}).get("error") if isinstance(reply, dict) else reply
         code = (reply or {}).get("code") if isinstance(reply, dict) else None
-        return Px4Download("refused", str(error or "refused"), None, code)
-    request = (reply.get("result") or {}).get("request")
+        return Px4Download("refused", str(error or "refused"), None, code, skipped=skipped)
+    result = reply.get("result") or {}
+    by_id = {f.id: f for f in served}
+    for item in result.get("skipped") or []:
+        if isinstance(item, dict) and item.get("flight_id") in by_id:
+            skipped[by_id[item["flight_id"]].path] = str(item.get("detail") or item.get("reason") or "skipped")
+    if any(isinstance(item, dict) for item in result.get("skipped") or []):
+        progress.line("  Skipped by the runtime host: " + "; ".join(
+            f"{item.get('flight_id')} ({item.get('detail') or item.get('reason')})"
+            for item in result["skipped"] if isinstance(item, dict)))
+    request = result.get("request")
     if not request:
-        return Px4Download("none", str((reply.get("result") or {}).get("detail") or ""))
-    return follow_px4_request(api, request, progress, clock=clock, sleep=sleep)
+        return Px4Download("none", str(result.get("detail") or ""), skipped=skipped)
+    download = follow_px4_request(api, request, progress, clock=clock, sleep=sleep)
+    download.skipped = skipped
+    return download
 
 
 # ----------------------------------------------------------------- the report
@@ -1465,7 +1532,8 @@ def logs_report(here: Path) -> tuple[bool, str]:
     return (False, text + "; " + "; ".join(problems)) if problems else (True, text)
 
 
-def px4_report(flight: Flight, here: Path) -> list[tuple[bool, str]]:
+def px4_report(flight: Flight, here: Path, skipped: str | None = None) -> list[tuple[bool, str]]:
+    """OK or WARN per PX4 log of the flight; ``skipped``: why its logs on PX4 were not downloaded."""
     if flight.unknown:
         logs = sorted(here.glob("px4/**/*.ulg"))
         return [(True, f"{_plural(len(logs), 'PX4 log')} no flight claims")]
@@ -1488,6 +1556,8 @@ def px4_report(flight: Flight, here: Path) -> list[tuple[bool, str]]:
             out.append((False, f"{name} missing: PX4 no longer has it and it was never pulled"))
         elif state == "downloading":
             out.append((False, f"{name} still downloading on the runtime host"))
+        elif skipped:
+            out.append((False, f"{name} on PX4 ({_size(size)}), not downloaded: {skipped}"))
         else:
             out.append((False, f"{name} still on PX4 ({_size(size)}); pull again once disarmed and landed"))
     return out
@@ -1542,13 +1612,14 @@ def px4_only_lines(flight: Flight, here: Path, items: dict[str, dict[str, Any]],
     return out
 
 
-def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None) -> list[ReportLine]:
+def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None,
+                  skipped: str | None = None) -> list[ReportLine]:
     label = flight.label
     lines: list[ReportLine] = []
     if not flight.pseudo:
         lines.append(ReportLine(label, "rosbag", *rosbag_report(flight, here, topics_listed)))
         lines.append(ReportLine(label, "III logs", *logs_report(here)))
-    lines += [ReportLine(label, "PX4 log", ok, text) for ok, text in px4_report(flight, here)]
+    lines += [ReportLine(label, "PX4 log", ok, text) for ok, text in px4_report(flight, here, skipped)]
     return lines
 
 
@@ -1672,6 +1743,7 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                                 severity="warning"))
     elif download.outcome == "skipped":
         findings.append(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_SKIPPED", download.detail, severity="warning"))
+    findings += skipped_findings(chosen, download.skipped)
     items = [item for item in ((download.request or {}).get("files") or []) if isinstance(item, dict)]
     if download.outcome not in ("none", "skipped"):
         try:  # the flights again: their PX4 logs and files changed
@@ -1794,7 +1866,8 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
             continue
         if flight.profile not in topics_cache:
             topics_cache[flight.profile] = profile_topics(flight.profile, flight_data.environment(args))
-        report += flight_report(flight, root / flight.path, topics_cache[flight.profile])
+        report += flight_report(flight, root / flight.path, topics_cache[flight.profile],
+                                download.skipped.get(flight.path))
     for item in items:
         if item.get("state") == "failed":
             what = item.get("file") or item.get("selector") or "PX4 log"
@@ -1854,7 +1927,8 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                             "skipped": [f.path for f in skipped], "removed": removed,
                             "failed": [{"path": f.path, "error": why} for f, why in failed],
                             "px4_download": {"outcome": download.outcome, "detail": download.detail,
-                                             "code": download.code, "request": download.request},
+                                             "code": download.code, "request": download.request,
+                                             "skipped": dict(download.skipped)},
                             "px4_logs": [{key: item.get(key) for key in (
                                 "id", "file", "size", "listed", "selector", "flight_id", "px4_only", "state",
                                 "already", "flown", "pulled_as", "error")} for item in items],
@@ -1863,9 +1937,43 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                             "report": [line.as_dict() for line in report]})
 
 
+def skipped_findings(flights: Sequence[Flight], skipped: dict[str, str]) -> list[Finding]:
+    """One warning per reason the PX4 logs of selected flights were not downloaded."""
+    by_reason: dict[str, list[Flight]] = {}
+    for flight in flights:
+        if flight.path in skipped and flight.px4_on_px4:
+            by_reason.setdefault(skipped[flight.path], []).append(flight)
+    findings = []
+    for reason, group in by_reason.items():
+        profile = group[0].profile
+        text = (f"{_plural(sum(len(f.px4_on_px4) for f in group), 'PX4 log')} of {_plural(len(group), 'flight')} "
+                f"({', '.join(f.id for f in group)}) stay on PX4: {reason}")
+        if reason.startswith(f"a flight of the {profile} profile"):
+            text += (f". A pull while the runtime host runs {profile} ('iii host provision --profile {profile}') "
+                     "downloads them into their flights")
+        findings.append(Finding("III_FLIGHT_DATA_PX4_LOGS_SKIPPED", text, severity="warning"))
+    return findings
+
+
+def _refusal_next_action(args: argparse.Namespace, download: Px4Download) -> NextAction:
+    """How to proceed after a request-level refusal, by its actual reason."""
+    detail = download.detail.lower()
+    again = ("iii", "flight-data", "pull", *_pull_selection(args))
+    if download.code == "PX4_LOG_DOWNLOAD_BUSY" or "another px4 log download" in detail:
+        return NextAction(("iii", "flight-data", "status"), "Wait for the running PX4 log download, then pull again.")
+    if "link" in detail:
+        return NextAction(again, "Pull again once the PX4 link is connected ('iii flight-data status').")
+    if "clock" in detail:
+        return NextAction(again, "Pull again once the onboard clock is synchronized ('iii flight-data status').")
+    if "armed" in detail or "landed" in detail:
+        return NextAction(again, "Pull again once the aircraft is disarmed and landed.")
+    return NextAction(again, "Pull again.")
+
+
 def _refused_pull(args: argparse.Namespace, download: Px4Download) -> CommandResult:
     """The daemon refused the download: nothing is copied; say how to proceed."""
-    payload = {"px4_download": {"outcome": download.outcome, "detail": download.detail, "code": download.code}}
+    payload = {"px4_download": {"outcome": download.outcome, "detail": download.detail, "code": download.code,
+                                "skipped": dict(download.skipped)}}
     if download.code in ARMING_CHECK_CODES:
         return _result(Outcome.REJECTED, "III_FLIGHT_DATA_PX4_DOWNLOAD_NEEDS_III",
                        f"PX4 log download refused: {download.detail}. Nothing was pulled.",
@@ -1887,10 +1995,8 @@ def _refused_pull(args: argparse.Namespace, download: Px4Download) -> CommandRes
                    f"PX4 log download refused: {download.detail}. Nothing was pulled.",
                    action="pull", args=args,
                    findings=(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_REFUSED",
-                                     "PX4 logs are downloaded only while the aircraft is disarmed and landed "
-                                     f"and III's PX4 arming check runs: {download.detail}"),),
-                   next_actions=(NextAction(("iii", "flight-data", "pull", *_pull_selection(args)),
-                                            "Pull again once the aircraft is disarmed and landed."),
+                                     f"the runtime host refused the whole download: {download.detail}"),),
+                   next_actions=(_refusal_next_action(args, download),
                                  NextAction(("iii", "flight-data", "pull", *_pull_selection(args),
                                              "--skip-px4-download"),
                                             "Copy the flights now and leave their PX4 logs on PX4.")),
