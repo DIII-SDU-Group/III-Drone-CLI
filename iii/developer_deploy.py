@@ -1504,6 +1504,14 @@ def _result(
         target=target,
         mutating=True,
     )
+    gate = (state or {}).get("vehicle_gate")
+    gate_findings = vehicle_gate.gate_findings(gate)
+    payload = {
+        "receipt": str(receipt_path),
+        "commands": list(results),
+        "totals": totals,
+        "vehicle_gate": gate,
+    }
     if failed is not None:
         failure_detail = " ".join(failed.get("stderr", "").strip().splitlines()[-1:])
         command_status = (
@@ -1526,15 +1534,17 @@ def _result(
                     + (f"; log: {failed['log']}" if failed.get("log") else "")
                     + (f"; detail: {failure_detail}" if failure_detail else ""),
                 ),
+                *gate_findings,
             ),
             evidence=(str(receipt_path),),
             payload_schema="iii.developer-deploy-receipt/v1",
-            payload={"receipt": str(receipt_path), "commands": list(results), "totals": totals},
+            payload=payload,
             next_actions=(next_action,),
         )
+    forced = vehicle_gate.forced(gate)
     return CommandResult(
         command="iii deploy dev",
-        outcome=Outcome.SUCCESS,
+        outcome=Outcome.WARNING if forced else Outcome.SUCCESS,
         summary=(
             "Developer deployment preview completed; no remote command was run."
             if dry_run
@@ -1543,11 +1553,13 @@ def _result(
                 if args.build
                 else "Developer workspace synchronized directly over SSH."
             )
+            + (" The restart gate was overridden by --force." if forced else "")
         ),
         code="III_DEVELOPER_DEPLOY_PREVIEW" if dry_run else "III_DEVELOPER_DEPLOY_COMPLETED",
         target=target,
+        findings=gate_findings,
         evidence=(str(receipt_path),),
         payload_schema="iii.developer-deploy-receipt/v1",
-        payload={"receipt": str(receipt_path), "commands": list(results), "totals": totals},
+        payload=payload,
         next_actions=(next_action,),
     )

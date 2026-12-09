@@ -1415,3 +1415,80 @@ def test_deployment_is_refused_before_any_command_when_the_vehicle_gate_fails(mo
     assert observed["force"] is True
     assert calls == []
     assert "--force does not override" in result.findings[0].message
+
+
+def _link_gate(kind, interface, detail, *, force=False):
+    from iii import vehicle_gate
+
+    link = vehicle_gate.SessionLink(kind, interface, detail, client="10.42.0.1")
+    if link.wired:
+        return vehicle_gate.RestartGate(True, "real", f"the aircraft is disarmed and landed and the "
+                                        f"session runs over {link.describe()}", link=link,
+                                        ethernet_required=True)
+    problem = vehicle_gate.link_problem(link)
+    if force:
+        return vehicle_gate.RestartGate(True, "real", f"{problem}; overridden by --force", forced=True,
+                                        link=link, ethernet_required=True, problems=(problem,))
+    return vehicle_gate.RestartGate(False, "real", problem, link=link, ethernet_required=True,
+                                    problems=(problem,))
+
+
+@pytest.mark.parametrize("paths", [["src"], ["setup"]])
+def test_a_deployment_over_wifi_is_refused_before_any_command(monkeypatch, tmp_path, paths):
+    from iii import vehicle_gate
+
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    calls = []
+    _allow_run(monkeypatch, calls)
+    monkeypatch.setattr(vehicle_gate, "evaluate",
+                        lambda *_a, force, **_k: _link_gate("wireless", "wlan0", "Wi-Fi", force=force))
+
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", path=paths))
+
+    assert result.code == "III_VEHICLE_GATE_REJECTED" and calls == []
+    assert result.summary.startswith("The session to the Pi does not run over Ethernet")
+    assert "wlan0 (Wi-Fi), not Ethernet" in result.findings[0].message
+    assert result.to_dict()["payload"]["link"]["interface"] == "wlan0"
+
+
+def test_a_forced_deployment_over_wifi_warns_and_reports_the_link(monkeypatch, tmp_path):
+    from iii import vehicle_gate
+
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    calls = []
+    _allow_run(monkeypatch, calls)
+    monkeypatch.setattr(vehicle_gate, "evaluate",
+                        lambda *_a, force, **_k: _link_gate("wireless", "wlan0", "Wi-Fi", force=force))
+
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", force=True))
+
+    assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
+    assert result.outcome.value == "warning" and result.exit_code == 10
+    assert "overridden by --force" in result.summary
+    assert "systemctl restart iii-system-daemon.service" in calls[-1][-1]
+    forced = [f for f in result.findings if f.code == vehicle_gate.GATE_FORCED]
+    assert forced and forced[0].severity == "warning" and "wlan0 (Wi-Fi)" in forced[0].message
+    rendered = json.loads(result.render_json())
+    assert rendered["payload"]["vehicle_gate"]["link"]["kind"] == "wireless"
+    assert rendered["payload"]["vehicle_gate"]["forced"] is True
+    assert "Warnings:" in result.render_human()
+
+
+def test_a_deployment_over_ethernet_reports_the_link(monkeypatch, tmp_path):
+    from iii import vehicle_gate
+
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    calls = []
+    _allow_run(monkeypatch, calls)
+    monkeypatch.setattr(vehicle_gate, "evaluate", lambda *_a, force, **_k: _link_gate(
+        "ethernet", "enx806d97376322", "USB Ethernet adapter, driver ax88179_178a", force=force))
+
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts"))
+
+    assert result.outcome.value == "success"
+    link = [f for f in result.findings if f.code == vehicle_gate.GATE_LINK]
+    assert link[0].message == "session to the Pi: enx806d97376322 (USB Ethernet adapter, driver ax88179_178a)"
+    assert result.to_dict()["payload"]["vehicle_gate"]["link"]["ethernet"] is True

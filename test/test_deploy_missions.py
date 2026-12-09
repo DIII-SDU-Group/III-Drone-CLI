@@ -263,3 +263,37 @@ def test_the_vehicle_gate_stops_the_install(pi, checkout, remote, monkeypatch):
     assert result.code == vehicle_gate.GATE_REJECTED
     assert _installed_catalog(pi) == before
     assert remote["restart"] == 0 and remote["rsync"] == []
+
+
+def test_a_forced_install_over_wifi_warns_and_reports_the_link(pi, checkout, remote, monkeypatch):
+    _edit_hover_tree(checkout)
+    link = vehicle_gate.SessionLink("wireless", "wlan0", "Wi-Fi", client="192.168.1.20")
+    problem = vehicle_gate.link_problem(link)
+    seen = {}
+
+    def forced(*_args, force, **_kwargs):
+        seen["force"] = force
+        return vehicle_gate.RestartGate(True, "opti_track", f"{problem}; overridden by --force", forced=True,
+                                        link=link, ethernet_required=True, problems=(problem,))
+
+    monkeypatch.setattr(vehicle_gate, "evaluate", forced)
+    result = deploy_missions.deploy(_args(pi, checkout, force=True))
+    assert seen["force"] is True
+    assert result.code == "III_DEPLOY_MISSIONS_INSTALLED"
+    assert result.outcome.value == "warning" and remote["restart"] == 1
+    assert any(f.code == vehicle_gate.GATE_FORCED and f.severity == "warning" for f in result.findings)
+    assert result.to_dict()["payload"]["vehicle_gate"]["link"]["kind"] == "wireless"
+
+
+def test_an_install_over_wifi_is_refused(pi, checkout, remote, monkeypatch):
+    _edit_hover_tree(checkout)
+    link = vehicle_gate.SessionLink("wireless", "wlan0", "Wi-Fi")
+    problem = vehicle_gate.link_problem(link)
+    monkeypatch.setattr(
+        vehicle_gate, "evaluate",
+        lambda *_a, **_k: vehicle_gate.RestartGate(False, "real", problem, link=link,
+                                                   ethernet_required=True, problems=(problem,)),
+    )
+    result = deploy_missions.deploy(_args(pi, checkout))
+    assert result.code == vehicle_gate.GATE_REJECTED
+    assert remote["restart"] == 0 and remote["rsync"] == []

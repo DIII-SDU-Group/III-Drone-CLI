@@ -72,8 +72,9 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "--force",
         action="store_true",
         help=(
-            "proceed although the aircraft's disarmed and landed state cannot be read "
-            "(never overrides an armed or flying aircraft)"
+            "proceed although the session to the Pi does not run over Ethernet or the "
+            "aircraft's disarmed and landed state cannot be read (never overrides an armed "
+            "or flying aircraft)"
         ),
     )
     developer_parser.set_defaults(

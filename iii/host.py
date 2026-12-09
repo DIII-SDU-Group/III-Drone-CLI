@@ -479,19 +479,24 @@ def _direct_result(
     failure: str,
     dry_run: bool = False,
     notes: Sequence[Finding] = (),
+    gate: vehicle_gate.RestartGate | None = None,
 ) -> CommandResult:
     failed = result["returncode"] not in {0, None}
     preview = dry_run and not failed
     host = target.rsplit("@", 1)[-1] if target else "iii.local"
+    forced = vehicle_gate.forced(gate)
+    payload: dict[str, Any] = {"command": dict(result)}
+    if gate is not None:
+        payload["vehicle_gate"] = gate.as_dict()
     return CommandResult(
         command=command,
-        outcome=Outcome.FAILED if failed else Outcome.SUCCESS,
+        outcome=Outcome.FAILED if failed else Outcome.WARNING if forced else Outcome.SUCCESS,
         summary=(
             failure
             if failed
             else f"{command} preview completed; no host command was run."
             if preview
-            else success
+            else success + (" The restart gate was overridden by --force." if forced else "")
         ),
         code=(
             "III_DEVELOPER_HOST_FAILED"
@@ -505,9 +510,10 @@ def _direct_result(
             (Finding("III_DEVELOPER_HOST_FAILED", result["stderr"] or "remote command failed"),)
             if failed
             else tuple(notes)
-        ),
+        )
+        + vehicle_gate.gate_findings(gate),
         payload_schema="iii.developer-host-command/v1",
-        payload={"command": dict(result)},
+        payload=payload,
         next_actions=(
             NextAction(("iii", "host", "inspect", "--host", host), "Inspect the developer host."),
         ),
@@ -570,6 +576,7 @@ def provision(args: argparse.Namespace) -> CommandResult:
             "Replace the stored client with --wifi-ssid instead.",
             "wifi",
         )
+    gate: vehicle_gate.RestartGate | None = None
     if not dry_run:
         # Provisioning restarts the daemon and the Runtime API.
         gate = vehicle_gate.evaluate(
@@ -650,6 +657,7 @@ def provision(args: argparse.Namespace) -> CommandResult:
         notes=notes,
         failure="Developer host provisioning stopped; inspect the plain Ansible output.",
         dry_run=dry_run,
+        gate=gate,
     )
 
 
@@ -866,8 +874,9 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "--force",
         action="store_true",
         help=(
-            "proceed although the aircraft's disarmed and landed state cannot be read "
-            "(never overrides an armed or flying aircraft)"
+            "proceed although the session to the Pi does not run over Ethernet or the "
+            "aircraft's disarmed and landed state cannot be read (never overrides an armed "
+            "or flying aircraft)"
         ),
     )
     provision_parser.set_defaults(func=provision, _iii_mutating=False, _iii_direct_mutation=True)

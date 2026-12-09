@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from iii import vehicle_gate
 from iii.__main__ import main
 from iii.host import _developer_first_boot_network, _developer_first_boot_user_data
 from iii import px4
@@ -117,7 +118,8 @@ def test_host_provision_is_convergent_by_default_and_full_on_request(monkeypatch
 def test_a_full_run_says_so_in_its_summary(monkeypatch, tmp_path):
     _provision_workspace(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        "iii.host.vehicle_gate.evaluate", lambda *_args, **_kwargs: SimpleNamespace(allowed=True)
+        "iii.host.vehicle_gate.evaluate",
+        lambda *_args, **_kwargs: vehicle_gate.RestartGate(True, "hil", "profile hil flies the simulated PX4"),
     )
     observed = {}
 
@@ -807,3 +809,44 @@ def test_ansible_runs_never_reuse_another_runs_ssh_control_master(monkeypatch, t
         ["ssh", "-o", f"ControlPath={directory / '0123456789'}", "-O", "exit", "iii-ansible-control"]
         for directory in directories
     ]
+
+
+def _wifi_gate(*, force):
+    link = vehicle_gate.SessionLink("wireless", "wlan0", "Wi-Fi", client="192.168.1.20")
+    problem = vehicle_gate.link_problem(link)
+    if force:
+        return vehicle_gate.RestartGate(True, "real", f"{problem}; overridden by --force", forced=True,
+                                        link=link, ethernet_required=True, problems=(problem,))
+    return vehicle_gate.RestartGate(False, "real", problem, link=link, ethernet_required=True,
+                                    problems=(problem,))
+
+
+def test_provisioning_over_wifi_is_refused_and_names_the_link(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    commands = []
+    monkeypatch.setattr(vehicle_gate, "evaluate", lambda *_a, force, **_k: _wifi_gate(force=force))
+    status, result, _ = _provision(["--profile", "real"], monkeypatch, run=_slot_probe_run("", commands))
+    assert status == 20 and result["code"] == "III_VEHICLE_GATE_REJECTED"
+    assert "wlan0 (Wi-Fi), not Ethernet" in result["findings"][0]["message"]
+    assert result["payload"]["link"]["kind"] == "wireless"
+    assert commands == []
+
+
+def test_forced_provisioning_over_wifi_warns_and_reports_the_link(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    observed = {}
+    monkeypatch.setattr(vehicle_gate, "evaluate", lambda *_a, force, **_k: _wifi_gate(force=force))
+
+    def run(command, **_kwargs):
+        observed["command"] = command
+        return _Completed()
+
+    status, result, _ = _provision(["--profile", "hil", "--force"], monkeypatch, run=run)
+    assert "command" in observed
+    assert status == 10 and result["outcome"] == "warning"
+    assert "overridden by --force" in result["summary"]
+    codes = {finding["code"]: finding for finding in result["findings"]}
+    assert codes[vehicle_gate.GATE_FORCED]["severity"] == "warning"
+    assert "wlan0 (Wi-Fi)" in codes[vehicle_gate.GATE_FORCED]["message"]
+    assert result["payload"]["vehicle_gate"]["link"]["interface"] == "wlan0"
+    assert result["payload"]["vehicle_gate"]["forced"] is True

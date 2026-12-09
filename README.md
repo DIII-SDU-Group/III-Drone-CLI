@@ -190,11 +190,18 @@ package-source refresh, an `apt update` and the install check over every
 package. The run summary names the slowest tasks. See
 `docs/host-provisioning.md` in the workspace.
 
-`iii host provision` and `iii deploy dev` both end by restarting the system
-daemon and the Runtime API. They are refused unless the aircraft is provably
-disarmed and landed (a Pi on `hil` or without a profile passes); `--force`
-proceeds when that state cannot be read, never when the aircraft is reported
-armed or in flight.
+`iii host provision`, `iii deploy dev` and `iii deploy missions` end by
+restarting the system daemon and the Runtime API. On `real` and `opti_track`
+they are refused unless the aircraft is provably disarmed and landed and the
+SSH session to the Pi runs over Ethernet (a Pi on `hil` or without a profile
+passes both). The Pi decides the link from the session's client address
+(`SSH_CONNECTION`) and `ip -o route get <client>`: a physical non-wireless
+interface (onboard, USB adapter or USB gadget) or loopback is Ethernet; Wi-Fi,
+cellular, tunnels, bridges and an unreadable route are not, and the refusal
+names the interface. `--force` proceeds over a non-Ethernet session and when
+the vehicle state cannot be read, with a warning result (exit 10), never when
+the aircraft is reported armed or in flight. The result and its JSON report
+the link (`vehicle_gate.link`).
 
 `iii px4 param-baseline --profile hil|real|opti_track --host <pi>` brings the
 flight controller to the profile's PX4 baseline (the standalone parameter

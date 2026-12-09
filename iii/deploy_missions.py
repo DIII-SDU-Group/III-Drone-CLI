@@ -373,13 +373,17 @@ def _result(
     detail: str | None = None,
     target: str | None = None,
 ) -> CommandResult:
+    gate = payload.get("vehicle_gate")
+    if outcome is Outcome.SUCCESS and vehicle_gate.forced(gate):
+        outcome = Outcome.WARNING
+        summary += " The restart gate was overridden by --force."
     return CommandResult(
         command=COMMAND,
         outcome=outcome,
         summary=summary,
         code=code,
         target=target,
-        findings=(Finding(code, detail),) if detail else (),
+        findings=((Finding(code, detail),) if detail else ()) + vehicle_gate.gate_findings(gate),
         payload_schema=SCHEMA,
         payload=payload,
         next_actions=(
@@ -498,7 +502,8 @@ def initialize(subparsers: Any) -> None:
             "the Pi, install it there in place of the old catalog (kept as a backup), and "
             "restart the runtime services. Refused when the change is not soft (C++ "
             "sources, CMake files or the generator differ from what the Pi was built from) "
-            "and unless the aircraft is disarmed and landed. --dry-run lists the missions "
+            "and, on real and opti_track, unless the aircraft is disarmed and landed and "
+            "the SSH session to the Pi runs over Ethernet. --dry-run lists the missions "
             "that would change."
         ),
     )
@@ -511,8 +516,9 @@ def initialize(subparsers: Any) -> None:
         "--force",
         action="store_true",
         help=(
-            "proceed although the aircraft's disarmed and landed state cannot be read "
-            "(never overrides an armed or flying aircraft)"
+            "proceed although the session to the Pi does not run over Ethernet or the "
+            "aircraft's disarmed and landed state cannot be read (never overrides an armed "
+            "or flying aircraft)"
         ),
     )
     parser.set_defaults(func=deploy, _iii_mutating=False, _iii_direct_mutation=True)
