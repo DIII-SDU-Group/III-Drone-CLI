@@ -165,6 +165,16 @@ iii config adopt --profile opti_track --host iii.local \
   --parameter '/opti_track/pose_relay/body_alignment_*' --dry-run
 ```
 
+`iii config sync --profile P --mode defaults` writes this checkout's tracked
+default into the runtime host's living default set (after saving the replaced
+set as `snapshots/pre_sync_*.yaml`) and selects it. With III running it goes
+through the configuration server like a GUI Apply: runtime-changeable values
+apply at once, boot-only values when their node starts next; with III shut
+down it writes the files. On `real` and `opti_track` it is refused unless PX4
+reports the aircraft disarmed; `--force` passes only a vehicle state that
+cannot be read, never an armed one (section 7.1 of
+`docs/configuration-system.md`).
+
 The workspace's `docs/configuration-system.md` (section 7.2) describes the
 sources, the shared `real`/`opti_track` and `sim`/`hil` defaults and the adopt
 flow.

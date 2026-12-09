@@ -128,13 +128,21 @@ def test_float_and_scalar_text():
 
 def test_the_real_tracked_default_keeps_everything_but_the_values(workspace):
     text = (workspace / REAL).read_text()
+    adopted = [-0.04, -0.2, 0.04, -1.5, 0.0, 1.5]
     result = config_adopt.write_values(
-        text, {**ALIGNMENT, "/tf/drone_to_mmwave": [-0.04, -0.2, 0.04, -1.5, 0.0, 1.5]},
+        text, {**ALIGNMENT, "/tf/drone_to_mmwave": adopted},
     )
+    # The radar transform is tuned in the tracked default; only its items that
+    # differ change, each written as the source writes it.
+    lines = text.splitlines()
+    start = lines.index("    /tf/drone_to_mmwave:") + 1
+    radar = [
+        (old, f"    - {config_adopt.float_text(new)}")
+        for old, new in zip(lines[start:start + len(adopted)], adopted)
+        if yaml.safe_load(old.strip()[2:]) != new
+    ]
     assert _changed(text, result) == [
-        ("    - -0.0375", "    - -0.04"),
-        ("    - -1.57079632679", "    - -1.5"),
-        ("    - 1.57079632679", "    - 1.5"),
+        *radar,
         ("    /opti_track/pose_relay/body_alignment_roll_deg: 0.0", "    /opti_track/pose_relay/body_alignment_roll_deg: 1.25"),
         ("    /opti_track/pose_relay/body_alignment_pitch_deg: 0.0", "    /opti_track/pose_relay/body_alignment_pitch_deg: -0.5"),
         ("    /opti_track/pose_relay/body_alignment_yaw_deg: 0.0", "    /opti_track/pose_relay/body_alignment_yaw_deg: 90.0"),
@@ -380,7 +388,7 @@ def test_no_filter_adopts_every_differing_value(pi, workspace):
                          "--confirm", "--non-interactive")
     assert code == 0, result
     assert sorted(item["name"] for item in result["payload"]["changes"]) == sorted([*ALIGNMENT, STICK])
-    assert result["payload"]["parameters_read"] == 272
+    assert result["payload"]["parameters_read"] == len(pi.values("opti_track"))
 
 
 def test_adopt_refuses_on_the_pi(pi, workspace, tmp_path, monkeypatch):

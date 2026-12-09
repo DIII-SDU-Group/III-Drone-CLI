@@ -12,6 +12,7 @@ from iii import config_inspect, runtime_routing
 from iii.__main__ import build_parser, main
 from iii.runner import inventory_parser
 
+from config_pi_fakes import values_of
 from config_pi_fakes import (  # noqa: F401 - fixtures
     ALIGNMENT,
     STICK,
@@ -146,7 +147,8 @@ def test_diff_against_a_snapshot_a_file_and_the_other_profile(pi, workspace, tmp
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
                         "--against", f"file:{pulled}")
     assert result["payload"]["differences"] == []
-    assert result["summary"].startswith("The 272 opti_track parameters on iii.local match ")
+    count = len(values_of(pulled.read_text()))
+    assert result["summary"].startswith(f"The {count} opti_track parameters on iii.local match ")
 
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
                         "--against", "branch:main")

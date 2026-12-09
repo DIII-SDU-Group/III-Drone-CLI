@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import yaml
 from iii import config_sync, runtime_routing
 from iii.__main__ import build_parser, main
 from iii.runner import inventory_parser
+from iii.runtime_api_client import RuntimeApiError
 
 BATTERY = "/inspection_demo/battery_voltage_threshold_v"
 RIGID_BODY = "/opti_track/pose_relay/rigid_body_id"
@@ -91,9 +93,61 @@ def _invoke(argv: list[str], environment: dict[str, str]) -> tuple[int, dict, st
     return status, json.loads(stdout.getvalue()), stderr.getvalue()
 
 
+DISARMED = {"source_availability": "available", "freshness": "fresh", "armed": False, "in_air": False}
+ARMED = {**DISARMED, "armed": True}
+UNKNOWN = {"source_availability": "unavailable", "freshness": "unknown", "armed": None, "in_air": None}
+
+
+class _Api:
+    """This host's Runtime API: the vehicle state and the configuration server."""
+
+    def __init__(self):
+        self.vehicle = DISARMED
+        self.server_profile = None
+        self.revision = 3
+        self.bodies = []
+        self.reply = None
+
+    def vehicle_status(self):
+        if isinstance(self.vehicle, Exception):
+            raise self.vehicle
+        self.vehicle_reads = getattr(self, "vehicle_reads", 0) + 1
+        return self.vehicle
+
+    def configuration_state(self):
+        if self.server_profile is None:
+            raise RuntimeApiError("Runtime API request failed with HTTP 503: unavailable")
+        return {"status": {}, "manifest": {"status": {
+            "tuning_runtime_profile": self.server_profile, "tuning_revision": self.revision}}}
+
+    def configuration_sync_defaults(self, body):
+        self.bodies.append(body)
+        if self.reply is not None:
+            return self.reply(body)
+        return {"accepted": True, "message": None, "overridable": None, "result": _server_result(body)}
+
+
+def _server_result(body, **overrides):
+    names = [edit["name"] for edit in body["edits"]]
+    result = {
+        "schema": "iii.configuration-default-sync-result/v1", "ok": True, "status": "committed",
+        "reason": None, "runtime_profile": body["runtime_profile"], "set": "tracked/default.yaml",
+        "snapshot": "snapshots/pre_sync_20261209T101500Z.yaml", "selected": True,
+        "live": [name for name in names if name != RIGID_BODY],
+        "pending": [name for name in names if name == RIGID_BODY], "not_running": [],
+        "restored": None, "revision": body["expected_revision"] + 1, "transaction": None,
+    }
+    result.update(overrides)
+    return result
+
+
 @pytest.fixture(autouse=True)
-def _system_is_down(monkeypatch):
-    monkeypatch.setattr(config_sync, "stack_running", lambda: False)
+def api(monkeypatch, tmp_path):
+    fake = _Api()
+    monkeypatch.setattr(config_sync, "runtime_api", lambda environment: fake)
+    monkeypatch.setattr(config_sync, "RUNTIME_ENV", tmp_path / "no-runtime.env")
+    monkeypatch.setattr(config_sync, "stack_running", lambda: fake.server_profile is not None)
+    return fake
 
 
 def test_sync_is_a_mutating_runtime_command():
@@ -231,23 +285,210 @@ def test_an_active_snapshot_set_is_left_in_place_and_the_default_is_selected(tmp
     assert len(list(field.parent.glob("pre_sync_*.yaml"))) == 1
 
 
-def test_writing_is_refused_while_the_system_runs(tmp_path, monkeypatch):
+def _sync(workspace, *extra):
+    return _invoke(
+        ["config", "sync", "--profile", "opti_track", "--mode", "defaults", *extra, "--confirm"],
+        _environment(workspace),
+    )
+
+
+def test_a_running_server_writes_through_the_runtime_api_not_the_files(tmp_path, api, capsys):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    before = living.read_bytes()
+    api.server_profile = "opti_track"
+    default = _installed_default("real")
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert result["code"] == "III_CONFIG_SYNC_APPLIED"
+    [body] = api.bodies
+    assert body["runtime_profile"] == "opti_track"
+    assert body["expected_revision"] == 3
+    assert body["expected_default_sha256"] == hashlib.sha256(before).hexdigest()
+    assert body["force"] is False
+    assert sorted(edit["name"] for edit in body["edits"]) == sorted([BATTERY, RIGID_BODY])
+    assert {edit["name"]: edit["value"] for edit in body["edits"]}[BATTERY] == (
+        default["/**"]["ros__parameters"][BATTERY]
+    )
+    # A complete sync also takes the default's other sections.
+    assert body["sections"] == {key: value for key, value in default.items() if key != "/**"}
+    # The server writes; this command does not touch the files.
+    assert living.read_bytes() == before
+    assert not (living.parent.parent / "snapshots").exists()
+    outcome = result["payload"]["result"]
+    assert outcome["write_path"] == "server"
+    assert outcome["pending"] == [RIGID_BODY] and outcome["live"] == [BATTERY]
+    assert outcome["snapshots"] == ["snapshots/pre_sync_20261209T101500Z.yaml"]
+    assert "1 applied live, 1 boot-only pending" in result["summary"]
+    assert "through the running configuration server" in capsys.readouterr().err
+
+
+def test_a_parameter_subset_goes_through_the_server_alone(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0, STICK: _values(living)[STICK] + 0.05})
+    api.server_profile = "opti_track"
+
+    status, result, _ = _sync(workspace, "--parameter", BATTERY)
+
+    assert status == 0, result
+    [body] = api.bodies
+    assert [edit["name"] for edit in body["edits"]] == [BATTERY]
+    assert body["sections"] is None  # the replaced default keeps its sections
+
+
+def test_a_server_running_another_profile_leaves_this_profile_to_the_files(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    api.server_profile = "real"
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert api.bodies == []
+    assert result["payload"]["result"]["write_path"] == "file"
+    assert _values(living)[BATTERY] == _installed_default("real")["/**"]["ros__parameters"][BATTERY]
+
+
+def test_a_running_server_the_api_cannot_reach_is_never_written_underneath(
+    tmp_path, api, monkeypatch
+):
     workspace = _workspace(tmp_path)
     living = _seed(workspace)
     _set(living, **{BATTERY: 21.0})
     before = living.read_bytes()
-    monkeypatch.setattr(config_sync, "stack_running", lambda: True)
+    monkeypatch.setattr(config_sync, "stack_running", lambda: True)  # but the API answers 503
 
-    status, result, _ = _invoke(
-        ["config", "sync", "--profile", "opti_track", "--mode", "defaults", "--confirm"],
-        _environment(workspace),
-    )
+    status, result, _ = _sync(workspace)
 
     assert status != 0
-    assert result["code"] == "III_CONFIG_SYNC_REJECTED"
-    assert "system is running" in result["findings"][0]["message"]
+    assert "cannot reach it" in json.dumps(result)
+    assert living.read_bytes() == before and api.bodies == []
+
+
+@pytest.mark.parametrize(
+    ("status_", "restored", "code", "outcome"),
+    [
+        ("rejected", None, "III_CONFIG_SYNC_REJECTED", "rejected"),
+        ("aborted", True, "III_CONFIG_SYNC_REJECTED", "rejected"),
+        ("aborted", False, "III_CONFIG_SYNC_PARTIAL", "partial"),
+        ("divergent", True, "III_CONFIG_SYNC_PARTIAL", "partial"),
+    ],
+)
+def test_a_failed_server_sync_reports_what_stands(tmp_path, api, status_, restored, code, outcome):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    api.server_profile = "opti_track"
+    api.reply = lambda body: {"accepted": True, "message": None, "overridable": None, "result": _server_result(
+        body, ok=False, status=status_, restored=restored, reason="/opti_track/pose_relay rejected update",
+        snapshot=None if restored else "snapshots/pre_sync_20261209T101500Z.yaml", selected=False,
+    )}
+
+    status, result, _ = _sync(workspace)
+
+    assert status != 0
+    assert result["code"] == code and result["outcome"] == outcome
+    text = json.dumps(result)
+    assert "rejected update" in text
+    if status_ == "divergent":
+        assert "III_CONFIG_SYNC_DIVERGENT" in text
+    if restored is False:
+        assert "pre_sync_20261209T101500Z" in text and "III_CONFIG_SYNC_NOT_RESTORED" in text
+    assert result["payload"]["result"]["written"] == []
+
+
+@pytest.mark.parametrize("server", [False, True])
+def test_an_armed_aircraft_is_refused_even_with_force(tmp_path, api, server):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    before = living.read_bytes()
+    api.vehicle = ARMED
+    api.server_profile = "opti_track" if server else None
+
+    status, result, _ = _sync(workspace, "--force")
+
+    assert status != 0
+    assert result["code"] == "III_CONFIG_SYNC_VEHICLE_GATE"
+    assert "vehicle is armed" in result["findings"][0]["message"]
+    assert "--force does not override" in result["findings"][0]["message"]
+    assert living.read_bytes() == before and api.bodies == []
+
+
+@pytest.mark.parametrize("vehicle", [UNKNOWN, RuntimeApiError("Runtime API unavailable")])
+def test_an_unknown_vehicle_state_needs_force(tmp_path, api, vehicle):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    before = living.read_bytes()
+    api.vehicle = vehicle
+
+    status, result, _ = _sync(workspace)
+    assert status != 0 and result["code"] == "III_CONFIG_SYNC_VEHICLE_GATE"
+    assert "--force when you know" in result["findings"][0]["message"]
     assert living.read_bytes() == before
-    assert not (living.parent.parent / "snapshots").exists()
+
+    status, result, _ = _sync(workspace, "--force")
+    assert status == 0, result
+    assert result["payload"]["vehicle_gate"]["forced"] is True
+    assert _values(living)[BATTERY] != 21.0
+
+
+def test_force_reaches_the_server_route(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+    api.vehicle = UNKNOWN
+    api.server_profile = "opti_track"
+
+    status, result, _ = _sync(workspace, "--force")
+
+    assert status == 0, result
+    assert api.bodies[0]["force"] is True
+
+
+def test_the_routes_own_gate_refusal_is_reported(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+    api.server_profile = "opti_track"
+    api.reply = lambda body: {"accepted": False, "message": "vehicle is armed", "overridable": False, "result": None}
+
+    status, result, _ = _sync(workspace)
+
+    assert status != 0 and result["code"] == "III_CONFIG_SYNC_VEHICLE_GATE"
+    assert "vehicle is armed" in result["findings"][0]["message"]
+
+
+def test_a_virtual_host_is_not_gated(tmp_path, api, monkeypatch):
+    workspace = _workspace(tmp_path)
+    living = _seed(workspace)
+    _set(living, **{BATTERY: 21.0})
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text("III_SYSTEM_PROFILE=hil\n")
+    monkeypatch.setattr(config_sync, "RUNTIME_ENV", runtime_env)
+    api.vehicle = ARMED  # the simulated PX4's state is not consulted
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    assert result["payload"]["vehicle_gate"]["host_profile"] == "hil"
+    assert getattr(api, "vehicle_reads", 0) == 0
+
+
+def test_a_disarmed_aircraft_is_written_and_the_gate_recorded(tmp_path, api):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+
+    status, result, _ = _sync(workspace)
+
+    assert status == 0, result
+    gate = result["payload"]["vehicle_gate"]
+    assert gate["allowed"] is True and gate["forced"] is False
+    assert gate["host_profile"] == "opti_track"
 
 
 @pytest.mark.parametrize(
@@ -352,3 +593,25 @@ def test_ground_computer_sends_its_tracked_default_to_the_pi(monkeypatch, tmp_pa
     assert BATTERY in stderr.getvalue()
     result = json.loads(stdout.getvalue())
     assert result["payload"]["runtime_result"]["code"] == "III_CONFIG_SYNC_APPLIED"
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        ("Runtime API request failed with HTTP 409: the configuration server runs profile real", "III_CONFIG_SYNC_REJECTED"),
+        ("Runtime API unavailable at http://127.0.0.1:8765: timed out", "III_CONFIG_SYNC_UNKNOWN"),
+    ],
+)
+def test_an_unanswered_server_sync_is_reported_as_unknown(tmp_path, api, error, code):
+    workspace = _workspace(tmp_path)
+    _set(_seed(workspace), **{BATTERY: 21.0})
+    api.server_profile = "opti_track"
+
+    def fail(body):
+        raise RuntimeApiError(error)
+
+    api.reply = fail
+
+    status, result, _ = _sync(workspace)
+
+    assert status != 0 and result["code"] == code

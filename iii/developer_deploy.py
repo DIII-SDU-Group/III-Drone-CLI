@@ -508,7 +508,11 @@ def _parameter_sync_command(remote_workspace: str) -> str:
         f'source {workspace}/setup/setup_"$profile".bash; '
         "export CLI_CONFIGURATION=dev; "
         f'exec {workspace}/tools/III-Drone-CLI/bin/iii config sync --profile "$profile" '
-        "--mode defaults --confirm --non-interactive"
+        # The deployment's own gate found the aircraft disarmed (or its state
+        # unreadable, under --force) just before the restart, and the freshly
+        # restarted Runtime API may not report the vehicle yet. --force still
+        # never passes an aircraft reported armed or in flight.
+        "--mode defaults --force --confirm --non-interactive"
     )
 
 
@@ -1131,8 +1135,8 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         )
 
     if getattr(args, "parameters", "keep") == "defaults" and results[-1]["returncode"] in {0, None}:
-        # The restart left the system down, so the configuration server cannot
-        # write its own values back. The command snapshots what it replaces.
+        # The restart left the system down, so the command writes the living
+        # files directly. It snapshots what it replaces.
         run_stage(
             _remote_command(
                 target, _parameter_sync_command(remote_workspace), ssh_options=ssh_options

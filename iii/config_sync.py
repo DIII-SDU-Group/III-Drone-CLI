@@ -10,6 +10,21 @@ Nothing is ever overwritten without a copy: before the living default is
 rewritten, the parameter set it replaces is saved as a snapshot beside it,
 where the operator interface can load it again.
 
+Two ways to write, chosen on the runtime host:
+
+- the configuration server runs the profile: through the server's durable
+  batch (the GUI Apply's path), via the local Runtime API's
+  ``POST /cli/configuration/sync-defaults``. Runtime-changeable values apply
+  live; boot-only values are persisted and pending until their node starts;
+  the server saves the replaced default as a snapshot, writes the living
+  default set and selects it in one transaction, compensated on failure;
+- no configuration server runs (III shut down), or it runs another profile:
+  the living files are written directly, since nothing writes them back.
+
+Both are refused on an aircraft profile unless PX4 reports the aircraft
+disarmed and landed; ``--force`` proceeds only when that state is unknown or
+cannot be read, never for an aircraft reported armed or in flight.
+
 The command runs on the runtime host against that host's living tree. From a
 ground computer it is routed to the Pi, and the checkout's tracked default
 travels with it, so an edited default needs no build to be applied.
@@ -18,7 +33,9 @@ travels with it, so an edited default needs no build to be applied.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +44,9 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from .host_clock import vehicle_refusal
 from .result import CommandResult, Finding, NextAction, Outcome
+from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 
 SCHEMA = "iii.config-sync/v1"
 MODES = ("keep", "defaults")
@@ -38,6 +57,10 @@ SOURCE_PARAMETER_SETS = "src/III-Drone-Configuration/config/parameter_sets"
 SOURCE_PROFILES = "src/III-Drone-Configuration/config/configuration_contract/profiles.json"
 ROS_SCOPE = "/**"
 COMMAND = "iii config sync"
+VIRTUAL_PROFILES = frozenset({"sim", "hil"})
+RUNTIME_ENV = Path("/etc/iii/runtime.env")
+# The server's batch is bounded by its own 30 s transaction timeout.
+SERVER_TIMEOUT_SECONDS = 90.0
 
 
 class SyncError(ValueError):
@@ -183,10 +206,11 @@ def _selector_scope(environment: Mapping[str, str], profile: str) -> str:
 
 
 def stack_running() -> bool:
-    """Whether the configuration server, and so the system, is running here.
+    """Whether a configuration server process runs on this host.
 
-    The server holds the living values in memory and writes them back, so the
-    living set must not be rewritten underneath it.
+    The server holds the living values of its profile in memory and writes
+    them back, so its profile's living set is then written through it, never
+    underneath it.
     """
 
     completed = subprocess.run(
@@ -194,6 +218,113 @@ def stack_running() -> bool:
     )
     own = {str(os.getpid()), str(os.getppid())}
     return any(pid.strip() and pid.strip() not in own for pid in completed.stdout.splitlines())
+
+
+def runtime_api(environment: Mapping[str, str]) -> RuntimeApiClient:
+    """This runtime host's own Runtime API."""
+
+    port = environment.get("III_RUNTIME_API_PORT", "8765")
+    return RuntimeApiClient(
+        base_url=environment.get("III_RUNTIME_API_URL") or f"http://127.0.0.1:{port}",
+        timeout_seconds=SERVER_TIMEOUT_SECONDS,
+    )
+
+
+def host_profile(environment: Mapping[str, str], profile: str) -> str:
+    """The profile this host flies: provisioned, else the environment's, else the synced one."""
+
+    try:
+        for line in RUNTIME_ENV.read_text(encoding="utf-8").splitlines():
+            if line.startswith("III_SYSTEM_PROFILE="):
+                value = line.split("=", 1)[1].strip().strip("'\"")
+                if value:
+                    return value
+    except OSError:
+        pass
+    return environment.get("III_SYSTEM_PROFILE") or profile
+
+
+@dataclass(frozen=True)
+class VehicleGate:
+    allowed: bool
+    profile: str
+    reason: str
+    overridable: bool = True
+    forced: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "host_profile": self.profile,
+            "reason": self.reason,
+            "overridable": self.overridable,
+            "forced": self.forced,
+        }
+
+
+def _armed_refusal(vehicle: Any) -> tuple[str | None, bool]:
+    """Why the aircraft is not provably disarmed and landed, and whether --force may pass it."""
+
+    if not isinstance(vehicle, Mapping):
+        return "vehicle state unknown", True
+    fields = vehicle.get("telemetry_fields")
+    fields = fields if isinstance(fields, Mapping) else {}
+
+    def reported(name: str) -> bool:
+        evidence = fields.get(name)
+        return vehicle.get(name) is True or (
+            isinstance(evidence, Mapping) and evidence.get("value") is True
+        )
+
+    # Any report of an armed or flying aircraft, also a stale or disputed one,
+    # is final.
+    if reported("armed"):
+        return "vehicle is armed", False
+    if reported("in_air"):
+        return "vehicle is in flight", False
+    return vehicle_refusal(vehicle), True
+
+
+def vehicle_gate(environment: Mapping[str, str], profile: str, *, force: bool) -> VehicleGate:
+    """Whether the living parameters may be written: PX4 reports the aircraft disarmed.
+
+    No Ethernet or other link requirement; the host's own Runtime API reports
+    the vehicle state. Virtual profiles fly a simulated PX4 and pass.
+    """
+
+    flying = host_profile(environment, profile)
+    if flying in VIRTUAL_PROFILES:
+        return VehicleGate(True, flying, f"profile {flying} flies the simulated PX4")
+    try:
+        reason, overridable = _armed_refusal(runtime_api(environment).vehicle_status())
+    except RuntimeApiError as exc:
+        reason, overridable = f"the Runtime API's vehicle state could not be read: {exc}", True
+    if reason is None:
+        return VehicleGate(True, flying, "PX4 reports the aircraft disarmed and landed")
+    if overridable and force:
+        return VehicleGate(True, flying, f"{reason}; overridden by --force", forced=True)
+    return VehicleGate(False, flying, reason, overridable=overridable)
+
+
+def write_path(environment: Mapping[str, str], profile: str) -> tuple[str, dict[str, Any] | None]:
+    """``("server", status)`` when the running configuration server holds the
+    profile, else ``("file", status or None)``."""
+
+    if not stack_running():
+        return "file", None
+    try:
+        state = runtime_api(environment).configuration_state()
+    except RuntimeApiError as exc:
+        raise SyncError(
+            "a configuration server runs here but the local Runtime API cannot reach it "
+            f"({exc}); nothing was written. Retry when it answers, or shut III down "
+            "(iii system shutdown) to write the files directly"
+        ) from None
+    status = ((state.get("manifest") or {}).get("status") or {}) if isinstance(state, dict) else {}
+    server_profile = status.get("tuning_runtime_profile")
+    if not server_profile:
+        raise SyncError("the configuration server does not say which profile it runs; nothing was written")
+    return ("server" if server_profile == profile else "file"), status
 
 
 def _same(left: Any, right: Any) -> bool:
@@ -223,6 +354,7 @@ def evaluate(
     defaults = _parameters(default_document, "the tracked default")
     schema = _installed_schema(environment)
     living_exists = active.is_file()
+    target_sha256 = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
     living = _parameters(_load(active, "living parameter set"), "living parameter set") if living_exists else {}
 
     requested = list(dict.fromkeys(parameters))
@@ -259,6 +391,7 @@ def evaluate(
         "living_exists": living_exists,
         "target_set": DEFAULT_REFERENCE,
         "target_path": str(target),
+        "target_sha256": target_sha256,
         "drift": drift,
         "changes": changes,
         "not_in_installed_schema": not_installed,
@@ -298,6 +431,16 @@ def show(plan: Mapping[str, Any], source: str, *, stream=None) -> None:
                 f"Mode defaults: {len(changes)} of {len(drift)} will be written to "
                 f"{plan['target_set']}; the set it replaces is saved as a snapshot first."
             )
+            if plan.get("write_path") == "server":
+                lines.append(
+                    "Written through the running configuration server: runtime-changeable "
+                    "values apply now, boot-only values when their node starts next."
+                )
+            elif plan.get("write_path") == "file":
+                lines.append(
+                    f"No configuration server runs {profile}: the living files are written "
+                    "directly; the values take effect at the next system start."
+                )
     if plan["not_in_installed_schema"]:
         lines.append(
             "Not in this runtime's installed schema, left out (deploy with --build): "
@@ -324,6 +467,8 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         environment=_environment(args),
     )
     result["default_source"] = source
+    if result["mode"] == "defaults" and result["changes"]:
+        result["write_path"] = write_path(_environment(args), profile)[0]
     show(result, source)
     return result
 
@@ -383,8 +528,14 @@ def write_defaults(
     )
 
     # A complete sync also takes the default's non-parameter sections (device
-    # paths and the like); a partial one keeps the living document's.
-    base = living_document if plan_["parameters"] else dict(default_document)
+    # paths and the like); a partial one keeps those of the default it
+    # replaces (the configuration server does the same).
+    if not plan_["parameters"]:
+        base = dict(default_document)
+    elif target.is_file():
+        base = _load(target, "living default set")
+    else:
+        base = living_document
     document = {key: value for key, value in base.items() if key != ROS_SCOPE}
     document = {ROS_SCOPE: {"ros__parameters": dict(sorted(values.items()))}, **document}
     schema_utils.save_parameter_file(target, document)
@@ -401,8 +552,48 @@ def write_defaults(
     }
 
 
+def write_through_server(
+    plan_: Mapping[str, Any],
+    default_document: Mapping[str, Any],
+    *,
+    revision: int,
+    force: bool,
+    environment: Mapping[str, str] = os.environ,
+) -> dict[str, Any]:
+    """Have the running configuration server write the living default set.
+
+    One durable batch on the server: live values applied and read back,
+    boot-only values pending, the replaced default saved as a snapshot, the
+    default set written and selected; compensated as a whole on failure.
+    """
+
+    defaults = _parameters(default_document, "the tracked default")
+    body = {
+        "runtime_profile": plan_["profile"],
+        "edits": [
+            {"name": item["name"], "value": defaults[item["name"]]} for item in plan_["changes"]
+        ],
+        "expected_revision": revision,
+        "expected_default_sha256": plan_.get("target_sha256"),
+        # A complete sync also takes the default's other sections; a partial
+        # one keeps those of the default it replaces.
+        "sections": None
+        if plan_["parameters"]
+        else {key: value for key, value in default_document.items() if key != ROS_SCOPE},
+        "force": force,
+    }
+    return runtime_api(environment).configuration_sync_defaults(body)
+
+
 def _result(
-    outcome: Outcome, code: str, summary: str, payload: Mapping[str, Any], detail: str | None = None
+    outcome: Outcome,
+    code: str,
+    summary: str,
+    payload: Mapping[str, Any],
+    detail: str | None = None,
+    *,
+    findings: Sequence[Finding] = (),
+    next_actions: Sequence[NextAction] = (),
 ) -> CommandResult:
     profile = payload.get("profile")
     return CommandResult(
@@ -412,10 +603,11 @@ def _result(
         code=code,
         target=profile,
         profile=profile,
-        findings=(Finding(code, detail),) if detail else (),
+        findings=((Finding(code, detail),) if detail else ()) + tuple(findings),
         payload_schema=SCHEMA,
         payload=payload,
-        next_actions=(
+        next_actions=tuple(next_actions)
+        or (
             NextAction(
                 ("iii", "config", "sync", "--profile", str(profile), "--dry-run"),
                 "Compare the living parameters with the tracked default.",
@@ -424,19 +616,137 @@ def _result(
     )
 
 
+def _gate_rejection(payload: Mapping[str, Any], reason: str, overridable: bool) -> CommandResult:
+    advice = (
+        ". Power the flight controller and check its MAVLink link, or pass --force when "
+        "you know the aircraft is disarmed on the ground."
+        if overridable
+        else ". --force does not override an armed or flying aircraft."
+    )
+    return _result(
+        Outcome.REJECTED,
+        "III_CONFIG_SYNC_VEHICLE_GATE",
+        "PX4 does not report the aircraft disarmed; no parameter was written.",
+        payload,
+        reason + advice,
+    )
+
+
+def _server_outcome(payload: dict[str, Any], reply: Mapping[str, Any]) -> CommandResult:
+    profile = payload["profile"]
+    if not reply.get("accepted"):
+        return _gate_rejection(
+            payload, str(reply.get("message") or "refused"), bool(reply.get("overridable"))
+        )
+    result = reply.get("result") or {}
+    snapshot = result.get("snapshot")
+    payload["result"] = {
+        "written": [item["name"] for item in payload["changes"]] if result.get("ok") else [],
+        "snapshots": [snapshot] if snapshot else [],
+        "set": result.get("set", DEFAULT_REFERENCE),
+        "write_path": "server",
+        "live": list(result.get("live") or []),
+        "pending": list(result.get("pending") or []),
+        "not_running": list(result.get("not_running") or []),
+        "revision": result.get("revision"),
+        "server": dict(result),
+    }
+    if result.get("ok"):
+        live, pending, idle = (
+            len(payload["result"]["live"]),
+            len(payload["result"]["pending"]),
+            len(payload["result"]["not_running"]),
+        )
+        kept = (
+            f"the replaced set is saved as {snapshot}"
+            if snapshot
+            else "there was no living default to replace"
+        )
+        return _result(
+            Outcome.SUCCESS,
+            "III_CONFIG_SYNC_APPLIED",
+            f"{len(payload['changes'])} {profile} parameters were set to the tracked default "
+            f"through the configuration server (revision {result.get('revision')}): {live} "
+            f"applied live, {pending} boot-only pending until their node starts, {idle} kept "
+            f"for nodes not running now; {kept}; {result.get('set')} is the active set.",
+            payload,
+        )
+    reason = str(result.get("reason") or "the configuration server refused the sync")
+    status_ = result.get("status")
+    if status_ == "rejected" or (status_ == "aborted" and result.get("restored") is True):
+        undone = (
+            ""
+            if status_ == "rejected"
+            else " Every live value was set back and the living default set and selector "
+            "were restored."
+        )
+        return _result(
+            Outcome.REJECTED,
+            "III_CONFIG_SYNC_REJECTED",
+            "The parameters were not synchronized; nothing was changed." + undone,
+            payload,
+            reason,
+        )
+    # Part of the batch may stand: report exactly what is known.
+    findings = []
+    if status_ == "divergent":
+        findings.append(
+            Finding(
+                "III_CONFIG_SYNC_DIVERGENT",
+                "Setting the live values back failed; the configuration server holds a "
+                "divergent fault, blocks further parameter writes and retries the exact "
+                "prior values on its own.",
+            )
+        )
+    if result.get("restored") is not True:
+        findings.append(
+            Finding(
+                "III_CONFIG_SYNC_NOT_RESTORED",
+                "The living default set or the selector may differ from before"
+                + (f"; the replaced default is kept as {snapshot}" if snapshot else "")
+                + ".",
+            )
+        )
+    return _result(
+        Outcome.PARTIAL,
+        "III_CONFIG_SYNC_PARTIAL",
+        "The sync failed part way and could not be fully undone; see the findings.",
+        payload,
+        reason,
+        findings=findings,
+        next_actions=(
+            NextAction(
+                ("iii", "config", "status", "--profile", str(profile)),
+                "See the configuration session, pending values and the active set.",
+            ),
+        ),
+    )
+
+
 def apply(args: argparse.Namespace) -> CommandResult:
     payload = dict(args._iii_retained_plan["preflight"])
     profile = payload["profile"]
+    environment = _environment(args)
     try:
         document, _source = _default_document(args, profile)
+        writing = payload["mode"] == "defaults" and bool(payload["changes"])
+        # The server's revision first, then the files: a GUI Apply in between
+        # changes the revision and the server refuses the stale plan.
+        path, server_status = write_path(environment, profile) if writing else ("file", None)
+        if writing and path != payload.get("write_path", path):
+            raise SyncError(
+                "the configuration server started or stopped after planning; run the command again"
+            )
         current = evaluate(
             profile,
             document,
             mode=payload["mode"],
             parameters=payload["parameters"],
-            environment=_environment(args),
+            environment=environment,
         )
-        if current["changes"] != payload["changes"]:
+        if current["changes"] != payload["changes"] or current["target_sha256"] != payload.get(
+            "target_sha256", current["target_sha256"]
+        ):
             raise SyncError("the living parameters changed after planning; run the command again")
         if payload["mode"] == "keep" or not payload["changes"]:
             return _result(
@@ -450,12 +760,41 @@ def apply(args: argparse.Namespace) -> CommandResult:
             raise SyncError(
                 f"profile {profile} has no living parameter set; start the system once to seed it"
             )
-        if stack_running():
-            raise SyncError(
-                "the system is running; shut it down first (iii system shutdown), because the "
-                "configuration server would write its own values back"
-            )
-        payload["result"] = write_defaults(payload, document, environment=_environment(args))
+        gate = vehicle_gate(environment, profile, force=bool(getattr(args, "force", False)))
+        payload["vehicle_gate"] = gate.as_dict()
+        if not gate.allowed:
+            return _gate_rejection(payload, gate.reason, gate.overridable)
+        payload["write_path"] = path
+        if path == "server":
+            try:
+                reply = write_through_server(
+                    payload,
+                    document,
+                    revision=int((server_status or {}).get("tuning_revision") or 0),
+                    force=bool(getattr(args, "force", False)),
+                    environment=environment,
+                )
+            except RuntimeApiError as exc:
+                if any(f"HTTP {code}" in str(exc) for code in (400, 404, 409, 422, 503)):
+                    raise SyncError(str(exc)) from None
+                # Sent, but no answer: the server may have committed.
+                return _result(
+                    Outcome.FAILED,
+                    "III_CONFIG_SYNC_UNKNOWN",
+                    "The configuration server did not answer the sync; whether it was "
+                    "applied is unknown.",
+                    payload,
+                    str(exc),
+                    next_actions=(
+                        NextAction(
+                            ("iii", "config", "status", "--profile", str(profile)),
+                            "See the configuration session's last result and the active set.",
+                        ),
+                    ),
+                )
+            return _server_outcome(payload, reply)
+        payload["result"] = write_defaults(payload, document, environment=environment)
+        payload["result"]["write_path"] = "file"
     except Exception as exc:  # noqa: BLE001 - every refusal is a typed result
         return _result(
             Outcome.REJECTED,
@@ -474,8 +813,9 @@ def apply(args: argparse.Namespace) -> CommandResult:
     return _result(
         Outcome.SUCCESS,
         "III_CONFIG_SYNC_APPLIED",
-        f"{len(written)} {profile} parameters were set to the tracked default; {kept}. "
-        "They take effect at the next system start.",
+        f"{len(written)} {profile} parameters were set to the tracked default in the living "
+        f"files (no configuration server runs {profile}); {kept}. They take effect at the "
+        "next system start.",
         payload,
     )
 
@@ -533,9 +873,14 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "(the default) writes nothing: a start already adds new parameters and keeps "
         "tuned values. --mode defaults writes the tracked default's values into the "
         "living default set and selects it, after saving the set it replaces as a "
-        "snapshot. Run from the III workspace; from a ground computer the command "
-        "runs on the Pi with this checkout's tracked default. The system must be "
-        "shut down to write. --dry-run only shows the difference. iii config diff lists "
+        "snapshot. While the configuration server runs the profile, the write goes "
+        "through it like a GUI Apply: runtime-changeable values apply live, boot-only "
+        "values when their node starts next. With III shut down the living files are "
+        "written directly. Refused on real and opti_track unless PX4 reports the "
+        "aircraft disarmed; --force passes only a vehicle state that cannot be read. "
+        "Run from the III workspace; from a ground computer the command "
+        "runs on the Pi with this checkout's tracked default. "
+        "--dry-run only shows the difference. iii config diff lists "
         "the differences (also against a snapshot or the other profile) without a plan, and "
         "iii config adopt goes the other way: it takes the Pi's values into this checkout's "
         "tracked default."
@@ -548,6 +893,14 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="NAME",
         help="limit --mode defaults to this parameter (repeatable; default: every parameter)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "write although the vehicle state cannot be read (never for an aircraft "
+            "reported armed or in flight)"
+        ),
     )
     parser.add_argument(
         "--defaults-stdin",

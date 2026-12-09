@@ -186,6 +186,15 @@ class RuntimeApiClient:
             "GET", f"/configuration/snapshots/{quote(snapshot_id, safe='/')}/download"
         )
 
+    def configuration_sync_defaults(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Write the living default set through the configuration server (``iii config sync``).
+
+        ``{"accepted", "message", "overridable", "result"}``; see the Runtime
+        API's ``POST /cli/configuration/sync-defaults``.
+        """
+
+        return self._request("POST", "/cli/configuration/sync-defaults", body)
+
     def configuration_living_set(
         self, runtime_profile: str | None = None, reference: str | None = None
     ) -> dict[str, Any]:
