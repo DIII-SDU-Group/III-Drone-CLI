@@ -3,8 +3,15 @@
 ``iii opti-track calibrate`` starts the pose relay's calibration through the
 Runtime API, shows its progress and the next hand motion while the operator
 moves the aircraft, and ends with a terminal bell when the fit is good enough
-(or failed). The relay applies the result at once and the runtime saves it to
-the opti_track parameters.
+(or failed). The runtime saves the result to the aircraft's calibration file
+and the relay, which forwards nothing to PX4 without a calibration, reloads
+it and forwards with it at once.
+
+``iii opti-track import-calibration`` is the one-time migration of a
+calibration made before the calibration file existed: it imports the
+alignment the retired ``/opti_track/pose_relay/body_alignment_*`` parameters
+of the Pi's opti_track living parameter set held, only while no calibration
+file exists, and refuses a zero alignment (calibration needed).
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 SCHEMA = "iii.opti-track-calibration/v1"
 START = "opti_track.calibration.start"
 CANCEL = "opti_track.calibration.cancel"
+IMPORT = "opti_track.calibration.import"
 TERMINAL_STATES = {"succeeded", "failed", "cancelled"}
 POLL_INTERVAL_S = 0.5
 # The relay ends a session at its own timeout; this only bounds a lost Runtime API.
@@ -55,9 +63,22 @@ def progress_line(state: dict[str, Any]) -> str:
     return f"[{bar}] {progress * 100:3.0f}%{clock}  {state.get('hint') or state.get('message') or ''}"
 
 
-def _result(outcome: Outcome, code: str, summary: str, payload: dict[str, Any], detail: str | None = None) -> CommandResult:
+def _forwarding(state: dict[str, Any]) -> str:
+    """Whether the relay forwards to PX4 with a calibration from its file."""
+    if state.get("calibrated") is True:
+        source = state.get("calibration_source") or "unknown source"
+        when = state.get("calibrated_at") or "unknown time"
+        return (f"The relay forwards to PX4 with {_alignment(state, 'applied')} from "
+                f"{state.get('calibration_file') or 'its calibration file'} ({source}, {when}).")
+    if state.get("calibrated") is False:
+        return f"The relay forwards NOTHING to PX4: not calibrated: {state.get('calibration_message') or 'unknown'}."
+    return "The relay's calibration state is unknown."
+
+
+def _result(outcome: Outcome, code: str, summary: str, payload: dict[str, Any], detail: str | None = None,
+            command: str = "iii opti-track calibrate") -> CommandResult:
     return CommandResult(
-        command="iii opti-track calibrate",
+        command=command,
         outcome=outcome,
         summary=summary,
         code=code,
@@ -74,20 +95,21 @@ def _result(outcome: Outcome, code: str, summary: str, payload: dict[str, Any], 
 def _finished(state: dict[str, Any]) -> CommandResult:
     payload = {"calibration": state}
     if state.get("state") == "succeeded":
-        saved = state.get("persist_message") or "saving to the opti_track parameters"
+        saved = state.get("persist_message") or "saving it to the calibration file"
         return _result(
-            Outcome.SUCCESS,
-            "III_OPTI_TRACK_CALIBRATION_SUCCEEDED",
-            f"Calibration complete: {_alignment(state, 'result')} applied "
+            Outcome.SUCCESS if state.get("persisted") is not False else Outcome.FAILED,
+            "III_OPTI_TRACK_CALIBRATION_SUCCEEDED" if state.get("persisted") is not False
+            else "III_OPTI_TRACK_CALIBRATION_NOT_SAVED",
+            f"Calibration complete: {_alignment(state, 'result')} "
             f"(residual {state.get('residual_deg') or 0:.2f} deg, uncertainty "
             f"{state.get('uncertainty_deg') or 0:.2f} deg). {saved}.",
             payload,
         )
     if state.get("state") == "cancelled":
         return _result(Outcome.CANCELLED, "III_OPTI_TRACK_CALIBRATION_CANCELLED",
-                       "The calibration was cancelled; the previous alignment stays applied.", payload)
+                       "The calibration was cancelled; the current calibration stays in use.", payload)
     return _result(Outcome.FAILED, "III_OPTI_TRACK_CALIBRATION_FAILED",
-                   "The calibration failed; the previous alignment stays applied.", payload,
+                   "The calibration failed; the current calibration stays in use.", payload,
                    str(state.get("message") or "no result"))
 
 
@@ -108,7 +130,9 @@ def watch(
         if session_id and state.get("session_id") not in {None, session_id}:
             sleep(POLL_INTERVAL_S)
             continue
-        if state.get("state") in TERMINAL_STATES:
+        # A success is over once the runtime has saved it (or failed to).
+        saving = state.get("state") == "succeeded" and state.get("persisted") is None
+        if state.get("state") in TERMINAL_STATES and not saving:
             if stream is not None:
                 stream.write("\r" + " " * len(last_line) + "\r\a")
                 stream.flush()
@@ -137,8 +161,8 @@ def calibrate(args: argparse.Namespace) -> CommandResult:
             if state is None:
                 return _result(Outcome.FAILED, "III_OPTI_TRACK_CALIBRATION_UNAVAILABLE",
                                "The runtime reports no OptiTrack calibration (is it the opti_track profile?).", {})
-            summary = f"Calibration {state.get('state')}: {state.get('message') or ''}".strip()
-            summary += f" Applied alignment: {_alignment(state, 'applied')}."
+            summary = f"Last calibration session {state.get('state')}: {state.get('message') or ''}".strip()
+            summary += " " + _forwarding(state)
             return _result(Outcome.SUCCESS, "III_OPTI_TRACK_CALIBRATION_STATUS", summary, {"calibration": state})
         if args.cancel:
             response = client.command(CANCEL, {})
@@ -147,7 +171,7 @@ def calibrate(args: argparse.Namespace) -> CommandResult:
                 return _result(Outcome.REJECTED, "III_OPTI_TRACK_CALIBRATION_REJECTED",
                                "The calibration was not cancelled.", {"response": response}, str(message))
             return _result(Outcome.SUCCESS, "III_OPTI_TRACK_CALIBRATION_CANCELLED",
-                           "The calibration was cancelled; the previous alignment stays applied.", {"response": response})
+                           "The calibration was cancelled; the current calibration stays in use.", {"response": response})
         response = client.command(START, {})
         if not response.get("accepted"):
             message = (response.get("rejection") or {}).get("message") or response.get("message")
@@ -168,11 +192,34 @@ def calibrate(args: argparse.Namespace) -> CommandResult:
         except KeyboardInterrupt:
             client.command(CANCEL, {})
             return _result(Outcome.INTERRUPTED, "III_OPTI_TRACK_CALIBRATION_CANCELLED",
-                           "The calibration was cancelled; the previous alignment stays applied.",
+                           "The calibration was cancelled; the current calibration stays in use.",
                            {"session_id": session_id})
     except RuntimeApiError as exc:
         return _result(Outcome.FAILED, "III_OPTI_TRACK_CALIBRATION_UNAVAILABLE",
                        "The Runtime API could not be reached.", {}, str(exc))
+
+
+def import_calibration(args: argparse.Namespace) -> CommandResult:
+    """The one-time import of the retired opti_track parameters' body alignment."""
+
+    command = "iii opti-track import-calibration"
+    if getattr(args, "_iii_dry_run", False):
+        return _result(Outcome.SUCCESS, "III_OPTI_TRACK_IMPORT_DRY_RUN",
+                       f"Dry run: would import the legacy calibration on {args.host} if no calibration file exists.",
+                       {"host": args.host}, command=command)
+    client = _client(args)
+    try:
+        response = client.command(IMPORT, {})
+    except RuntimeApiError as exc:
+        return _result(Outcome.FAILED, "III_OPTI_TRACK_CALIBRATION_UNAVAILABLE",
+                       "The Runtime API could not be reached.", {}, str(exc), command=command)
+    message = (response.get("rejection") or {}).get("message") or response.get("message") or ""
+    details = (response.get("result") or {}).get("import") or (response.get("rejection") or {}).get("details") or {}
+    if not response.get("accepted"):
+        return _result(Outcome.REJECTED, "III_OPTI_TRACK_IMPORT_REFUSED", "Nothing was imported.",
+                       {"response": response, "import": details}, str(message), command=command)
+    return _result(Outcome.SUCCESS, "III_OPTI_TRACK_IMPORT_DONE", f"Imported: {message}.",
+                   {"response": response, "import": details}, command=command)
 
 
 def initialize(parser: argparse.ArgumentParser) -> None:
@@ -183,9 +230,10 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         description=(
             "Start the pose relay's body-alignment calibration (opti_track profile, aircraft "
             "disarmed), show its progress and the next hand motion while you move the aircraft "
-            "in the cage, and ring the terminal bell when it ends. The relay applies the result "
-            "at once and the runtime saves it to the opti_track parameters. --status shows the "
-            "last session, --cancel stops a running one."
+            "in the cage, and ring the terminal bell when it ends. The runtime saves the result "
+            "to the aircraft's calibration file and the relay, which forwards nothing to PX4 "
+            "without one, forwards with it at once. --status shows the last session and whether "
+            "the relay forwards, --cancel stops a running one."
         ),
     )
     stored_host.add_host_option(calibrate_parser)
@@ -194,3 +242,18 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     choice.add_argument("--cancel", action="store_true", help="cancel the running calibration")
     choice.add_argument("--no-wait", action="store_true", help="start and return without following it")
     calibrate_parser.set_defaults(func=calibrate, _iii_mutating=False, _iii_direct_mutation=True)
+
+    import_parser = commands.add_parser(
+        "import-calibration",
+        help="import the calibration of the retired opti_track parameters once (no recalibration)",
+        description=(
+            "One-time migration: when the aircraft has no calibration file yet, import the body "
+            "alignment the retired /opti_track/pose_relay/body_alignment_* parameters of its "
+            "opti_track living parameter set held, write the calibration file and have the relay "
+            "forward with it. Refused when a calibration file exists (it never replaces one), when "
+            "the legacy alignment is zero (never calibrated: run iii opti-track calibrate) or "
+            "belongs to another rigid body. Aircraft disarmed."
+        ),
+    )
+    stored_host.add_host_option(import_parser)
+    import_parser.set_defaults(func=import_calibration, _iii_mutating=False, _iii_direct_mutation=True)

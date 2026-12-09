@@ -988,3 +988,31 @@ def test_host_set_show_and_clear(monkeypatch):
     assert stored_host.read() is None
     # A host command takes no --host of its own.
     assert main(["--host", "x.local", "host", "show", "--json"], stdout=StringIO()) == 64
+
+
+def test_opti_track_provisioning_stores_the_rigid_body_id(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(
+        ["--profile", "opti_track", "--opti-track-rigid-body-id", "10", "--dry-run"], monkeypatch, which=None
+    )
+    assert status == 0, result
+    command = result["payload"]["command"]["command"]
+    assert command[command.index("iii_opti_track_rigid_body_id=10") - 1] == "-e"
+    # Without the option, a later run keeps the Pi's stored ID (the playbook refuses none).
+    status, result, _ = _provision(["--profile", "opti_track", "--dry-run"], monkeypatch, which=None)
+    assert status == 0
+    assert not any("iii_opti_track_rigid_body_id" in part for part in result["payload"]["command"]["command"])
+
+
+def test_the_rigid_body_id_is_opti_track_only_and_a_non_negative_integer(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(
+        ["--profile", "hil", "--opti-track-rigid-body-id", "10", "--dry-run"], monkeypatch, which=None
+    )
+    assert status == 64
+    assert result["code"] == "III_DEVELOPER_HOST_RIGID_BODY_INVALID"
+    for value in ("-1", "ten"):
+        status, result, _ = _provision(
+            ["--profile", "opti_track", f"--opti-track-rigid-body-id={value}", "--dry-run"], monkeypatch, which=None
+        )
+        assert status == 64 and result["code"] == "III_USAGE_ERROR"

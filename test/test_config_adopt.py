@@ -19,7 +19,7 @@ from iii import config_adopt
 from iii.__main__ import main
 
 from config_pi_fakes import (  # noqa: F401 - fixtures
-    ALIGNMENT,
+    PID_GAINS,
     CONFIGURATION,
     GRIPPER,
     STICK,
@@ -32,9 +32,9 @@ from config_pi_fakes import (  # noqa: F401 - fixtures
 REAL = "src/III-Drone-Configuration/config/parameter_sets/real/tracked/default.yaml"
 SIM = "src/III-Drone-Configuration/config/parameter_sets/sim/tracked/default.yaml"
 MANIFEST = "src/III-Drone-Configuration/config/configuration_contract/package-manifest.json"
-ROLL = "/opti_track/pose_relay/body_alignment_roll_deg"
-CALIBRATION = ("config", "adopt", "--profile", "opti_track", "--host", "iii.local",
-               "--parameter", "/opti_track/pose_relay/body_alignment_*")
+KP = "/control/maneuver_controller/cable_landing_line_pid_along_kp"
+ADOPT_GAINS = ("config", "adopt", "--profile", "opti_track", "--host", "iii.local",
+               "--parameter", "/control/maneuver_controller/cable_landing_line_pid_along_k*")
 
 
 def _iii(root: Path, *argv: str, stdin: str = "") -> tuple[int, str, str]:
@@ -130,7 +130,7 @@ def test_the_real_tracked_default_keeps_everything_but_the_values(workspace):
     text = (workspace / REAL).read_text()
     adopted = [-0.04, -0.2, 0.04, -1.5, 0.0, 1.5]
     result = config_adopt.write_values(
-        text, {**ALIGNMENT, "/tf/drone_to_mmwave": adopted},
+        text, {**PID_GAINS, "/tf/drone_to_mmwave": adopted},
     )
     # The radar transform is tuned in the tracked default; only its items that
     # differ change, each written as the source writes it.
@@ -141,11 +141,12 @@ def test_the_real_tracked_default_keeps_everything_but_the_values(workspace):
         for old, new in zip(lines[start:start + len(adopted)], adopted)
         if yaml.safe_load(old.strip()[2:]) != new
     ]
+    # In file order: the gains come before the radar transform.
     assert _changed(text, result) == [
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_kp: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_kp: 1.25"),
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_ki: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_ki: 0.5"),
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_kd: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_kd: 0.75"),
         *radar,
-        ("    /opti_track/pose_relay/body_alignment_roll_deg: 0.0", "    /opti_track/pose_relay/body_alignment_roll_deg: 1.25"),
-        ("    /opti_track/pose_relay/body_alignment_pitch_deg: 0.0", "    /opti_track/pose_relay/body_alignment_pitch_deg: -0.5"),
-        ("    /opti_track/pose_relay/body_alignment_yaw_deg: 0.0", "    /opti_track/pose_relay/body_alignment_yaw_deg: 90.0"),
     ]
 
 
@@ -175,12 +176,12 @@ def test_type_range_and_option_refusals():
 
 def test_out_of_range_unknown_and_read_only_values_are_refused_before_anything_changes(pi, workspace):
     before = _texts(workspace)
-    pi.set("opti_track", "tracked/default.yaml", **{ROLL: 200.0})
-    code, result = _json(workspace, *CALIBRATION, "--confirm", "--non-interactive")
+    pi.set("opti_track", "tracked/default.yaml", **{KP: 200.0})
+    code, result = _json(workspace, *ADOPT_GAINS, "--confirm", "--non-interactive")
     assert result["outcome"] == "rejected"
-    assert f"{ROLL} is 200.0, above the manifest's maximum 180.0" in result["findings"][0]["message"]
+    assert f"{KP} is 200.0, above the manifest's maximum 5.0" in result["findings"][0]["message"]
 
-    pi.set("opti_track", "tracked/default.yaml", **{ROLL: 1.25, "/retired/parameter": 3})
+    pi.set("opti_track", "tracked/default.yaml", **{KP: 1.25, "/retired/parameter": 3})
     code, result = _json(workspace, "config", "adopt", "--profile", "opti_track", "--host", "iii.local",
                          "--parameter", "/retired/*", "--confirm", "--non-interactive")
     assert "/retired/parameter is not in the tracked default and the parameter manifest" in result["findings"][0]["message"]
@@ -197,10 +198,10 @@ def test_out_of_range_unknown_and_read_only_values_are_refused_before_anything_c
     # A read-only manifest entry is refused.
     manifest = workspace / "src/III-Drone-Configuration/config/parameters/parameter_manifest.yaml"
     manifest.write_text(manifest.read_text().replace(
-        "    body_alignment_roll_deg:\n      type: float\n",
-        "    body_alignment_roll_deg:\n      readonly: true\n      type: float\n"))
-    code, result = _json(workspace, *CALIBRATION, "--confirm", "--non-interactive")
-    assert f"{ROLL} is read-only in the parameter manifest" in result["findings"][0]["message"]
+        "    cable_landing_line_pid_along_kp:\n      type: float\n",
+        "    cable_landing_line_pid_along_kp:\n      readonly: true\n      type: float\n"))
+    code, result = _json(workspace, *ADOPT_GAINS, "--confirm", "--non-interactive")
+    assert f"{KP} is read-only in the parameter manifest" in result["findings"][0]["message"]
     assert {path: text for path, text in _texts(workspace).items()} == before
 
 
@@ -212,7 +213,7 @@ def test_regenerated_hashes_are_what_the_package_validation_accepts(workspace):
     manifest_text = (workspace / MANIFEST).read_text()
     assert config_adopt.contract_check(workspace)["manifest_id"] == json.loads(manifest_text)["manifest_id"]
 
-    new = config_adopt.write_values(text, ALIGNMENT)
+    new = config_adopt.write_values(text, PID_GAINS)
     (workspace / REAL).write_text(new)
     # The tracked default alone changed: the package refuses its stale hash.
     with pytest.raises(config_adopt.AdoptError, match="configuration artifact hash mismatch: tracked_defaults/real/default.yaml"):
@@ -234,7 +235,7 @@ def test_regenerated_hashes_are_what_the_package_validation_accepts(workspace):
                                      sort_keys=True, separators=(",", ":")).encode()).hexdigest() == value["manifest_id"]
 
     # A tracked value outside the schema is refused by the same check.
-    (workspace / REAL).write_text(text.replace("body_alignment_pitch_deg: 0.0", "body_alignment_pitch_deg: 95.0"))
+    (workspace / REAL).write_text(text.replace("cable_landing_line_pid_along_ki: 0.0", "cable_landing_line_pid_along_ki: 95.0"))
     broken, _ = config_adopt.regenerate_manifest(manifest_text, "real", (workspace / REAL).read_bytes())
     (workspace / MANIFEST).write_text(broken)
     with pytest.raises(config_adopt.AdoptError, match="value is above maximum"):
@@ -250,34 +251,34 @@ def test_the_capture_layout_is_the_cmake_one():
     assert {installed: source for source, installed in pairs} == config_adopt.CAPTURE_LAYOUT
 
 
-# --- The calibration, end to end -------------------------------------------------------------
+# --- A parameter group, end to end -------------------------------------------------------------
 
 
-def test_the_optitrack_calibration_is_adopted_into_the_real_default(pi, workspace, capsys):
+def test_a_parameter_group_is_adopted_into_the_real_default(pi, workspace, capsys):
     before = _texts(workspace)
-    code, out, _ = _iii(workspace, *CALIBRATION, "--dry-run", "--operation-id", "iii-adopt-calibration")
+    code, out, _ = _iii(workspace, *ADOPT_GAINS, "--dry-run", "--operation-id", "iii-adopt-calibration")
     err = capsys.readouterr().err
     assert code == 0, out
     flat = " ".join(err.split())
     assert f"Values to adopt from opti_track's live values on iii.local into {REAL}:" in err
-    assert f"{ROLL} 0.0 1.25 restart" in flat
+    assert f"{KP} 0.0 1.25 -" in flat  # live: no restart needed
     assert "real also draws from the real tracked default and gets these values too" in flat
     # real still holds 0.0 on the Pi: named by --parameter, so adopted with a warning.
-    assert "Warning: " + ROLL + ": real holds 0.0 on iii.local, not the adopted 1.25; adopted because --parameter names it" in err
+    assert "Warning: " + KP + ": real holds 0.0 on iii.local, not the adopted 1.25; adopted because --parameter names it" in err
     assert "Nothing is written to the Pi and nothing is committed." in err
     assert ("iii config adopt --profile opti_track --host iii.local --parameter "
-            "'/opti_track/pose_relay/body_alignment_*' --operation-id iii-adopt-calibration --confirm --non-interactive") in out
+            "'/control/maneuver_controller/cable_landing_line_pid_along_k*' --operation-id iii-adopt-calibration --confirm --non-interactive") in out
     assert _texts(workspace) == before
 
-    code, result = _json(workspace, *CALIBRATION, "--operation-id", "iii-adopt-calibration", "--confirm",
+    code, result = _json(workspace, *ADOPT_GAINS, "--operation-id", "iii-adopt-calibration", "--confirm",
                          "--non-interactive")
     assert code == 0 and result["code"] == "III_CONFIG_ADOPTED", result
     assert len([f for f in result["findings"] if f["severity"] == "warning"]) == 3
     after = _texts(workspace)
     assert _changed(before[REAL], after[REAL]) == [
-        ("    /opti_track/pose_relay/body_alignment_roll_deg: 0.0", "    /opti_track/pose_relay/body_alignment_roll_deg: 1.25"),
-        ("    /opti_track/pose_relay/body_alignment_pitch_deg: 0.0", "    /opti_track/pose_relay/body_alignment_pitch_deg: -0.5"),
-        ("    /opti_track/pose_relay/body_alignment_yaw_deg: 0.0", "    /opti_track/pose_relay/body_alignment_yaw_deg: 90.0"),
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_kp: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_kp: 1.25"),
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_ki: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_ki: 0.5"),
+        ("    /control/maneuver_controller/cable_landing_line_pid_along_kd: 0.0", "    /control/maneuver_controller/cable_landing_line_pid_along_kd: 0.75"),
     ]
     assert after[SIM] == before[SIM]
     assert result["payload"]["written"] == [REAL, MANIFEST]
@@ -295,32 +296,32 @@ def test_the_optitrack_calibration_is_adopted_into_the_real_default(pi, workspac
     assert result["next_actions"][5]["command"][4] == "real"
     assert "Nothing was written to the Pi and nothing was committed." in result["summary"]
     # Nothing on the Pi changed and nothing was committed.
-    assert pi.values("opti_track")[ROLL] == 1.25 and pi.values("real")[ROLL] == 0.0
+    assert pi.values("opti_track")[KP] == 1.25 and pi.values("real")[KP] == 0.0
 
-    code, again = _json(workspace, *CALIBRATION, "--operation-id", "iii-adopt-calibration", "--confirm",
+    code, again = _json(workspace, *ADOPT_GAINS, "--operation-id", "iii-adopt-calibration", "--confirm",
                         "--non-interactive")
     assert again["code"] == "III_OPERATION_ALREADY_COMPLETE"
     assert _texts(workspace) == after
     # Now the default holds them: nothing to adopt.
-    code, result = _json(workspace, *CALIBRATION, "--confirm", "--non-interactive")
+    code, result = _json(workspace, *ADOPT_GAINS, "--confirm", "--non-interactive")
     assert result["code"] == "III_CONFIG_ADOPT_NOTHING"
 
 
 def test_adopt_from_a_snapshot_on_the_pi_and_from_a_pulled_file(pi, workspace, tmp_path):
-    pi.set("opti_track", "snapshots/lab-2026-12-01.yaml", **{ROLL: 2.5})
-    code, result = _json(workspace, *CALIBRATION, "--from", "snapshot:snapshots/lab-2026-12-01.yaml",
+    pi.set("opti_track", "snapshots/lab-2026-12-01.yaml", **{KP: 2.5})
+    code, result = _json(workspace, *ADOPT_GAINS, "--from", "snapshot:snapshots/lab-2026-12-01.yaml",
                          "--confirm", "--non-interactive")
     assert code == 0, result
-    assert [item["name"] for item in result["payload"]["changes"]] == [ROLL]
-    assert yaml.safe_load((workspace / REAL).read_text())["/**"]["ros__parameters"][ROLL] == 2.5
+    assert [item["name"] for item in result["payload"]["changes"]] == [KP]
+    assert yaml.safe_load((workspace / REAL).read_text())["/**"]["ros__parameters"][KP] == 2.5
     assert result["payload"]["source"]["from"] == "snapshot"
 
     pulled = tmp_path / "pulled.yaml"
     pulled.write_text(pi.living["opti_track"]["tracked/default.yaml"])
-    code, result = _json(workspace, *CALIBRATION, "--from", f"file:{pulled}", "--confirm", "--non-interactive")
+    code, result = _json(workspace, *ADOPT_GAINS, "--from", f"file:{pulled}", "--confirm", "--non-interactive")
     assert code == 0, result
     values = yaml.safe_load((workspace / REAL).read_text())["/**"]["ros__parameters"]
-    assert {name: values[name] for name in ALIGNMENT} == ALIGNMENT
+    assert {name: values[name] for name in PID_GAINS} == PID_GAINS
     assert config_adopt.contract_check(workspace)["manifest_id"] == json.loads((workspace / MANIFEST).read_text())["manifest_id"]
 
 
@@ -329,22 +330,22 @@ def test_adopt_from_a_snapshot_on_the_pi_and_from_a_pulled_file(pi, workspace, t
 
 def test_a_retained_plan_is_refused_when_the_values_changed(pi, workspace):
     before = _texts(workspace)
-    code, _, _ = _iii(workspace, *CALIBRATION, "--dry-run", "--operation-id", "iii-adopt-stale")
+    code, _, _ = _iii(workspace, *ADOPT_GAINS, "--dry-run", "--operation-id", "iii-adopt-stale")
     assert code == 0
-    pi.set("opti_track", "tracked/default.yaml", **{ROLL: 1.5})
-    code, result = _json(workspace, *CALIBRATION, "--operation-id", "iii-adopt-stale", "--confirm", "--non-interactive")
+    pi.set("opti_track", "tracked/default.yaml", **{KP: 1.5})
+    code, result = _json(workspace, *ADOPT_GAINS, "--operation-id", "iii-adopt-stale", "--confirm", "--non-interactive")
     assert result["outcome"] == "rejected"
-    assert (f"the values read changed since plan iii-adopt-stale was made: {ROLL} was 1.25, now 1.5"
+    assert (f"the values read changed since plan iii-adopt-stale was made: {KP} was 1.25, now 1.5"
             in result["findings"][0]["message"])
     assert _texts(workspace) == before
 
 
 def test_a_retained_plan_is_refused_when_the_tracked_default_changed(pi, workspace):
-    _iii(workspace, *CALIBRATION, "--dry-run", "--operation-id", "iii-adopt-edited")
+    _iii(workspace, *ADOPT_GAINS, "--dry-run", "--operation-id", "iii-adopt-edited")
     path = workspace / REAL
     path.write_text(path.read_text() + "# edited by hand\n")
     edited = _texts(workspace)
-    code, result = _json(workspace, *CALIBRATION, "--operation-id", "iii-adopt-edited", "--confirm", "--non-interactive")
+    code, result = _json(workspace, *ADOPT_GAINS, "--operation-id", "iii-adopt-edited", "--confirm", "--non-interactive")
     assert result["outcome"] == "rejected"
     assert "real/tracked/default.yaml changed since plan iii-adopt-edited was made" in result["findings"][0]["message"]
     assert _texts(workspace) == edited
@@ -357,24 +358,24 @@ def test_a_value_the_other_profile_holds_differently_needs_parameter(pi, workspa
     before = _texts(workspace)
     # Selected by --node only: real holds 0.0 on the Pi, so it is refused.
     code, result = _json(workspace, "config", "adopt", "--profile", "opti_track", "--host", "iii.local",
-                         "--node", "/opti_track/pose_relay", "--confirm", "--non-interactive")
+                         "--node", "/control/maneuver_controller", "--confirm", "--non-interactive")
     assert result["outcome"] == "rejected"
     message = result["findings"][0]["message"]
-    assert f"{ROLL}: real holds 0.0 on iii.local, not the adopted 1.25; name it with --parameter" in message
+    assert f"{KP}: real holds 0.0 on iii.local, not the adopted 1.25; name it with --parameter" in message
     assert _texts(workspace) == before
 
     # real holds the same value: no conflict, adopted without naming it.
-    for name, value in ALIGNMENT.items():
+    for name, value in PID_GAINS.items():
         pi.set("real", "tracked/default.yaml", **{name: value})
     code, result = _json(workspace, "config", "adopt", "--profile", "opti_track", "--host", "iii.local",
-                         "--node", "/opti_track/pose_relay", "--confirm", "--non-interactive")
+                         "--node", "/control/maneuver_controller", "--confirm", "--non-interactive")
     assert code == 0 and result["code"] == "III_CONFIG_ADOPTED", result
     assert result["payload"]["conflicts"] == [] and result["payload"]["partners"] == ["real"]
 
 
 def test_a_partner_that_cannot_be_read_is_noted(pi, workspace):
     pi.living.pop("real")
-    code, result = _json(workspace, *CALIBRATION, "--confirm", "--non-interactive")
+    code, result = _json(workspace, *ADOPT_GAINS, "--confirm", "--non-interactive")
     assert code == 0, result
     assert any("real's values on iii.local could not be compared" in item["message"] for item in result["findings"])
     # sim and hil share sim: hil is the partner there.
@@ -384,13 +385,13 @@ def test_a_partner_that_cannot_be_read_is_noted(pi, workspace):
 
 
 def test_no_filter_adopts_every_differing_value(pi, workspace):
-    for name, value in ALIGNMENT.items():
+    for name, value in PID_GAINS.items():
         pi.set("real", "tracked/default.yaml", **{name: value})
     pi.set("real", "tracked/default.yaml", **{STICK: 0.4})
     code, result = _json(workspace, "config", "adopt", "--profile", "opti_track", "--host", "iii.local",
                          "--confirm", "--non-interactive")
     assert code == 0, result
-    assert sorted(item["name"] for item in result["payload"]["changes"]) == sorted([*ALIGNMENT, STICK])
+    assert sorted(item["name"] for item in result["payload"]["changes"]) == sorted([*PID_GAINS, STICK])
     assert result["payload"]["parameters_read"] == len(pi.values("opti_track"))
 
 
@@ -398,7 +399,7 @@ def test_adopt_refuses_on_the_pi(pi, workspace, tmp_path, monkeypatch):
     marker = tmp_path / "runtime.env"
     marker.write_text("III_SYSTEM_PROFILE=real\n")
     monkeypatch.setattr(config_adopt, "PI_RUNTIME_ENV", marker)
-    code, result = _json(workspace, *CALIBRATION, "--confirm", "--non-interactive")
+    code, result = _json(workspace, *ADOPT_GAINS, "--confirm", "--non-interactive")
     assert "this computer is the Pi" in result["findings"][0]["message"]
 
 

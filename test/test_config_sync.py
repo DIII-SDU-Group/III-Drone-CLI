@@ -15,7 +15,8 @@ from iii.runner import inventory_parser
 from iii.runtime_api_client import RuntimeApiError
 
 BATTERY = "/inspection_demo/battery_voltage_threshold_v"
-RIGID_BODY = "/opti_track/pose_relay/rigid_body_id"
+# A boot-only (constant) parameter: pending until its node starts.
+QUEUE_SIZE = "/control/maneuver_controller/maneuver_queue_size"
 STICK = "/mission/manual_stick_input_threshold"
 REPOSITORY = Path(__file__).resolve().parents[3]
 
@@ -142,8 +143,8 @@ def _server_result(body, **overrides):
         "schema": "iii.configuration-default-sync-result/v1", "ok": True, "status": "committed",
         "reason": None, "runtime_profile": body["runtime_profile"], "set": "tracked/default.yaml",
         "snapshot": "snapshots/pre_sync_20261209T101500Z.yaml", "selected": True,
-        "live": [name for name in names if name != RIGID_BODY],
-        "pending": [name for name in names if name == RIGID_BODY], "not_running": [],
+        "live": [name for name in names if name != QUEUE_SIZE],
+        "pending": [name for name in names if name == QUEUE_SIZE], "not_running": [],
         "restored": None, "revision": body["expected_revision"] + 1, "transaction": None,
     }
     result.update(overrides)
@@ -269,7 +270,7 @@ def test_an_edited_checkout_default_is_applied_without_a_build(tmp_path):
     workspace = _workspace(tmp_path)
     living = _seed(workspace)
     source = workspace / config_sync.SOURCE_PARAMETER_SETS / "real/tracked/default.yaml"
-    _set(source, **{RIGID_BODY: 10})
+    _set(source, **{QUEUE_SIZE: 10})
 
     status, result, _ = _invoke(
         ["config", "sync", "--profile", "opti_track", "--mode", "defaults", "--confirm"],
@@ -278,7 +279,7 @@ def test_an_edited_checkout_default_is_applied_without_a_build(tmp_path):
 
     assert status == 0, result
     assert result["payload"]["default_source"] == str(source)
-    assert _values(living)[RIGID_BODY] == 10
+    assert _values(living)[QUEUE_SIZE] == 10
 
 
 def test_an_active_snapshot_set_is_left_in_place_and_the_default_is_selected(tmp_path):
@@ -314,7 +315,7 @@ def _sync(workspace, *extra):
 def test_a_running_server_writes_through_the_runtime_api_not_the_files(tmp_path, api, capsys):
     workspace = _workspace(tmp_path)
     living = _seed(workspace)
-    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    _set(living, **{BATTERY: 21.0, QUEUE_SIZE: 7})
     before = living.read_bytes()
     api.server_profile = "opti_track"
     default = _installed_default("real")
@@ -328,7 +329,7 @@ def test_a_running_server_writes_through_the_runtime_api_not_the_files(tmp_path,
     assert body["expected_revision"] == 3
     assert body["expected_default_sha256"] == hashlib.sha256(before).hexdigest()
     assert body["force"] is False
-    assert sorted(edit["name"] for edit in body["edits"]) == sorted([BATTERY, RIGID_BODY])
+    assert sorted(edit["name"] for edit in body["edits"]) == sorted([BATTERY, QUEUE_SIZE])
     assert {edit["name"]: edit["value"] for edit in body["edits"]}[BATTERY] == (
         default["/**"]["ros__parameters"][BATTERY]
     )
@@ -339,7 +340,7 @@ def test_a_running_server_writes_through_the_runtime_api_not_the_files(tmp_path,
     assert not (living.parent.parent / "snapshots").exists()
     outcome = result["payload"]["result"]
     assert outcome["write_path"] == "server"
-    assert outcome["pending"] == [RIGID_BODY] and outcome["live"] == [BATTERY]
+    assert outcome["pending"] == [QUEUE_SIZE] and outcome["live"] == [BATTERY]
     assert outcome["snapshots"] == ["snapshots/pre_sync_20261209T101500Z.yaml"]
     assert "1 applied live, 1 boot-only pending" in result["summary"]
     assert "Written through the configuration server (III is booted)" in capsys.readouterr().err
@@ -403,10 +404,10 @@ def test_a_running_server_the_api_cannot_reach_is_never_written_underneath(
 def test_a_failed_server_sync_reports_what_stands(tmp_path, api, status_, restored, code, outcome):
     workspace = _workspace(tmp_path)
     living = _seed(workspace)
-    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    _set(living, **{BATTERY: 21.0, QUEUE_SIZE: 7})
     api.server_profile = "opti_track"
     api.reply = lambda body: {"accepted": True, "message": None, "overridable": None, "result": _server_result(
-        body, ok=False, status=status_, restored=restored, reason="/opti_track/pose_relay rejected update",
+        body, ok=False, status=status_, restored=restored, reason="/control/maneuver_controller rejected update",
         snapshot=None if restored else "snapshots/pre_sync_20261209T101500Z.yaml", selected=False,
     )}
 
@@ -731,7 +732,7 @@ def test_with_the_stack_stopped_the_booted_server_persists_values_for_the_nodes_
     # nodes' start instead of applied live.
     workspace = _workspace(tmp_path)
     living = _seed(workspace)
-    _set(living, **{BATTERY: 21.0, RIGID_BODY: 7})
+    _set(living, **{BATTERY: 21.0, QUEUE_SIZE: 7})
     before = living.read_bytes()
     api.server_profile = "opti_track"
     api.reply = lambda body: {"accepted": True, "message": None, "overridable": None, "result": _server_result(

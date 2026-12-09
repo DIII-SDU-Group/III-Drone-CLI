@@ -23,10 +23,12 @@ from iii.runtime_api_client import RuntimeApiError
 REPOSITORY = Path(__file__).resolve().parents[3]
 CONFIGURATION = REPOSITORY / "src/III-Drone-Configuration"
 REAL_DEFAULT = CONFIGURATION / "config/parameter_sets/real/tracked/default.yaml"
-ALIGNMENT = {
-    "/opti_track/pose_relay/body_alignment_roll_deg": 1.25,
-    "/opti_track/pose_relay/body_alignment_pitch_deg": -0.5,
-    "/opti_track/pose_relay/body_alignment_yaw_deg": 90.0,
+# A group of live float parameters, 0.0 in both tracked defaults, that the
+# fake Pi holds differently.
+PID_GAINS = {
+    "/control/maneuver_controller/cable_landing_line_pid_along_kp": 1.25,
+    "/control/maneuver_controller/cable_landing_line_pid_along_ki": 0.5,
+    "/control/maneuver_controller/cable_landing_line_pid_along_kd": 0.75,
 }
 STICK = "/mission/manual_stick_input_threshold"
 GRIPPER = "/payload/charger_gripper/gripper_command_interface"
@@ -82,7 +84,7 @@ class FakePi:
         self.living_route = living_route
         self.living: dict[str, dict[str, str]] = {
             "opti_track": {
-                "tracked/default.yaml": set_text({**base, **ALIGNMENT, STICK: 0.4}),
+                "tracked/default.yaml": set_text({**base, **PID_GAINS, STICK: 0.4}),
                 "snapshots/lab-2026-12-01.yaml": set_text({**base, STICK: 0.45}),
             },
             "real": {"tracked/default.yaml": set_text(base)},
@@ -195,7 +197,7 @@ class FakePi:
             "body": {"plan": {
                 "operator_id": operator,
                 "edits": [{"name": name, "node_id": "configuration", "value": value,
-                           "restart_required": "runtime" if "pose_relay" in name else "none"}
+                           "restart_required": "runtime" if "cable_landing_line_pid_along" in name else "none"}
                           for name, value in edits.items()],
                 "previous_persisted_values": previous,
             }, "result": {}},
