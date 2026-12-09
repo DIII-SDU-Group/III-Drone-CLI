@@ -751,6 +751,48 @@ def event_note(event: dict[str, Any]) -> tuple[str, str] | None:
         return "rosbag", f"{event.get('bag') or 'rosbag'} dropped" + _reason(event)
     if name == "error":
         return "error", str(event.get("detail") or "")
+    return _record_note(name, event)
+
+
+def _change_text(change: dict[str, Any]) -> str:
+    result = str(change.get("result") or "").replace("_", " ")
+    return f"{change.get('name')} {change.get('old')!r} -> {change.get('new')!r} ({result})"
+
+
+def _record_note(name: str, event: dict[str, Any]) -> tuple[str, str] | None:
+    """Instants of what every flight records (docs/flight-data.md "What a flight records")."""
+    if name == "processes_running":
+        processes = [str(p.get("name")) for p in event.get("processes") or [] if isinstance(p, dict)]
+        return "processes", (f"{len(processes)} running: {', '.join(processes)}" if processes else "none running yet")
+    if name == "process_started":
+        return "processes", f"{event.get('node')} process started (pid {event.get('pid')})"
+    if name == "parameters_recorded":
+        pending = event.get("pending_boot") or []
+        return "parameters", (f"{event.get('values')} parameters of {event.get('parameter_set')} "
+                              f"(revision {event.get('revision')})" + (f"; {len(pending)} boot-only pending" if pending else ""))
+    if name == "parameters_pending_at_boot":
+        return "parameters", "booted with boot-only values pending: " + ", ".join(event.get("names") or [])
+    if name == "parameter_updated":
+        changes = [_change_text(change) for change in event.get("changes") or [] if isinstance(change, dict)]
+        more = f" and {event['more_changes']} more" if event.get("more_changes") else ""
+        return "parameters", (f"{event.get('kind')} by {event.get('source')}: " + "; ".join(changes[:3])
+                              + (f" and {len(changes) - 3} more" if len(changes) > 3 else "") + more
+                              + (f" ({event['reason']})" if event.get("reason") else ""))
+    if name == "parameter_set_changed":
+        return "parameters", f"active set {event.get('previous')} -> {event.get('parameter_set')}"
+    if name == "mission_content_recorded":
+        return "mission", f"{event.get('mission_id')}: {len(event.get('files') or [])} files copied to {event.get('folder')}"
+    if name == "operator_command":
+        verdict = "accepted" if event.get("accepted") else "refused"
+        return "command", (f"{event.get('command')} {verdict} ({event.get('source')})"
+                           + (f": {event['reason']}" if event.get("reason") else ""))
+    if name == "operator_command_result":
+        return "command", f"{event.get('command')} {event.get('status')}" + (
+            f": {event['message']}" if event.get("message") else "")
+    if name == "recording_unhealthy":
+        return "recording", "not healthy, arming held: " + "; ".join(event.get("reasons") or [])
+    if name == "recording_healthy":
+        return "recording", "healthy again, arming hold released"
     return None
 
 
@@ -997,6 +1039,32 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
                                     f"{recording.get('topic_count') or 0} topics" if recording.get("active") else "off"))
     if recording.get("error") and not recording.get("blocked"):  # the storage warning says why
         problems.append(f"recording: {recording['error']}")
+    health = state.get("recording_health") or {}
+    if health:
+        if health.get("healthy"):
+            lines.append("Health:      recording healthy")
+        else:
+            held = " (arming held)" if health.get("arming_held") else ""
+            lines.append("Health:      recording NOT healthy" + held + ": " + "; ".join(health.get("reasons") or []))
+            problems.append("recording not healthy" + held + ": " + "; ".join(health.get("reasons") or []))
+    parameters = state.get("parameters") or {}
+    if parameters:
+        if parameters.get("recorded"):
+            pending = parameters.get("pending_boot") or []
+            lines.append(f"Parameters:  set {parameters.get('parameter_set')} (revision {parameters.get('revision')}), "
+                         f"{_plural(int(parameters.get('updates') or 0), 'update')} this flight"
+                         + (f"; {len(pending)} boot-only pending" if pending else ""))
+        elif state.get("flight"):
+            lines.append("Parameters:  not recorded yet (no active set from the configuration server)")
+            problems.append("the open flight has no parameter record yet: is the configuration server running?")
+    software = state.get("software") or {}
+    if software:
+        lines.append(f"Software:    {software.get('summary') or 'unknown'}"
+                     + (f", deployed {software['deployed_at']}" if software.get("deployed_at") else ""))
+    resources = state.get("resources") or {}
+    if resources.get("running"):
+        lines.append(f"Resources:   {resources.get('samples') or 0} samples, monitor "
+                     f"{resources.get('monitor_ms')} ms per sample, {resources.get('processes') or 0} processes")
     link = state.get("px4_link") or {}
     lines.append("PX4 link:    " + ("connected" if link.get("connected") else f"not connected {link.get('error') or ''}".rstrip()))
     px4_log = state.get("px4_log") or {}
@@ -1428,9 +1496,15 @@ class ReportLine:
     part: str
     ok: bool
     text: str
+    # A missing or broken part of the record: FAIL instead of WARN.
+    failed: bool = False
+
+    @property
+    def result(self) -> str:
+        return "OK" if self.ok else ("FAIL" if self.failed else "WARN")
 
     def as_dict(self) -> dict[str, Any]:
-        return {"flight": self.flight, "part": self.part, "result": "OK" if self.ok else "WARN", "text": self.text}
+        return {"flight": self.flight, "part": self.part, "result": self.result, "text": self.text}
 
 
 def profile_topics(profile: str, environment: dict[str, str] | None = None) -> list[str] | None:
@@ -1612,6 +1686,19 @@ def px4_only_lines(flight: Flight, here: Path, items: dict[str, dict[str, Any]],
     return out
 
 
+def record_report(label: str, here: Path, *, open_flight: bool = False) -> list[ReportLine]:
+    """The record's own parts (software, parameters, missions, resources, logs,
+    message definitions): ``iii_drone_contracts.flight_record``."""
+    try:
+        from iii_drone_contracts import flight_record
+    except ImportError as exc:  # an older installed contracts package
+        return [ReportLine(label, "record", False, f"cannot verify the record ({exc}); reinstall the CLI")]
+    checks = flight_record.verify_flight(here, open_flight=open_flight)
+    return [ReportLine(label, check.part, check.level == flight_record.OK, check.text,
+                       failed=check.level == flight_record.FAIL)
+            for check in checks if check.part != "record" or check.level != flight_record.OK]
+
+
 def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None,
                   skipped: str | None = None) -> list[ReportLine]:
     label = flight.label
@@ -1620,6 +1707,8 @@ def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None,
         lines.append(ReportLine(label, "rosbag", *rosbag_report(flight, here, topics_listed)))
         lines.append(ReportLine(label, "III logs", *logs_report(here)))
     lines += [ReportLine(label, "PX4 log", ok, text) for ok, text in px4_report(flight, here, skipped)]
+    if not flight.pseudo:
+        lines += record_report(label, here, open_flight=flight.open)
     return lines
 
 
@@ -1630,7 +1719,7 @@ def render_report(lines: Sequence[ReportLine]) -> list[str]:
         if line.flight != current:
             current = line.flight
             out.append(f"  {current}")
-        out.append(f"    {line.part:<9} {'OK' if line.ok else 'WARN':<4}  {line.text}")
+        out.append(f"    {line.part:<9} {line.result:<4}  {line.text}")
     return out
 
 
@@ -1875,10 +1964,24 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                                                                          f"{item.get('error')}"))
     warnings = [line for line in report if not line.ok]
     display = "\n".join(render_report(report)) if report else ""
+    failures = [line for line in warnings if line.failed]
+    if failures:
+        findings.append(Finding("III_FLIGHT_DATA_RECORD_INCOMPLETE",
+                                f"{_plural(len(failures), 'part')} of the selected flight records missing or broken "
+                                "(FAIL in the report): " + "; ".join(f"{line.flight} {line.part}" for line in failures[:6]),
+                                severity="error"))
     if warnings:
         findings.append(Finding("III_FLIGHT_DATA_INCOMPLETE",
                                 f"{_plural(len(warnings), 'part')} of the selected flights missing, cut off or "
-                                "still on PX4 (WARN in the report)", severity="warning"))
+                                "still on PX4 (WARN or FAIL in the report)", severity="warning"))
+    not_pulled = [f for f in flights if not f.pseudo and not f.open and local_copy(f, root) is None
+                  and f not in chosen]
+    if not_pulled:
+        findings.append(Finding(
+            "III_FLIGHT_DATA_NOT_PULLED_ON_HOST",
+            f"{_plural(len(not_pulled), 'closed flight')} on the host not here "
+            f"({_plural(sum(1 for f in not_pulled if not f.flown), 'not flown')}: they hold operator commands and "
+            "parameter changes too): pull them with 'iii flight-data pull --all'", severity="warning"))
 
     pulled_flights = [f for f in pulled if not f.px4_only]
     pulled_logs = [(name, size) for f in pulled if f.px4_only for name, size in f.files
@@ -1935,6 +2038,74 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
                             "px4_only_conflicts": [{"path": path, "file": name, "reason": why}
                                                    for path, found in conflicts.items() for name, why in found.items()],
                             "report": [line.as_dict() for line in report]})
+
+
+def verify(args: argparse.Namespace) -> CommandResult:
+    """``iii flight-data verify [<flight>|--all|--since]``: is each record complete?
+
+    Each selected flight's copy here is checked part by part
+    (``iii_drone_contracts.flight_record``: software, parameters, PX4
+    parameters, message definitions, missions, resources, logs, plus the
+    rosbag and PX4 log report of ``pull``). A flight on the host that is not
+    here is reported, flown or not. Any FAIL fails the command.
+    """
+    try:
+        flights, _now = read_flights(args)
+    except HostError as exc:
+        return _unavailable("verify", args, exc)
+    root = flight_data.local_root(args)
+    if root is None:
+        return _result(Outcome.USAGE_ERROR, "III_FLIGHT_DATA_NO_WORKSPACE", "No III workspace found for flight-data/.",
+                       action="verify", args=args)
+    real = [f for f in flights if not f.pseudo]
+    if getattr(args, "all", False) or getattr(args, "since", None):
+        chosen = _filtered(args, real)
+    else:
+        flight, problem = resolve(real, args.name)
+        if flight is None:
+            return _result(Outcome.REJECTED, "III_FLIGHT_DATA_NOT_FOUND", problem[:1].upper() + problem[1:] + ".",
+                           action="verify", args=args,
+                           next_actions=(NextAction(("iii", "flight-data", "list"), "See the flights."),))
+        chosen = [flight]
+    remote = flight_data.remote(args)
+    report: list[ReportLine] = []
+    topics_cache: dict[str, list[str] | None] = {}
+    missing_here = []
+    for flight in chosen:
+        here = (root / flight.path) if not remote else local_copy(flight, root)
+        if here is None or not here.is_dir():
+            if flight.open:
+                report.append(ReportLine(flight.label, "copy", False, "the open flight: verified once it has closed "
+                                                                      "and is pulled"))
+            else:
+                missing_here.append(flight)
+                report.append(ReportLine(flight.label, "copy", False,
+                                         f"not pulled here ({'flown' if flight.flown else 'not flown'}"
+                                         f"{', cut off' if flight.state == 'cut off' else ''}): "
+                                         "'iii flight-data pull --all'", failed=True))
+            continue
+        if flight.profile not in topics_cache:
+            topics_cache[flight.profile] = profile_topics(flight.profile, flight_data.environment(args))
+        report += flight_report(flight, here, topics_cache[flight.profile])
+    failures = [line for line in report if line.failed]
+    warnings = [line for line in report if not line.ok and not line.failed]
+    findings = []
+    if failures:
+        findings.append(Finding("III_FLIGHT_DATA_RECORD_INCOMPLETE",
+                                f"{_plural(len(failures), 'part')} missing or broken: "
+                                + "; ".join(f"{line.flight} {line.part}" for line in failures[:8]), severity="error"))
+    if warnings:
+        findings.append(Finding("III_FLIGHT_DATA_RECORD_WARNINGS", f"{_plural(len(warnings), 'part')} with a warning",
+                                severity="warning"))
+    outcome = Outcome.FAILED if failures else Outcome.WARNING if warnings else Outcome.SUCCESS
+    summary = (f"{_plural(len(chosen), 'flight record')} verified: "
+               + ("complete." if outcome == Outcome.SUCCESS else
+                  f"{len(failures)} FAIL, {len(warnings)} WARN."))
+    actions = (NextAction(("iii", "flight-data", "pull", "--all"), "Pull the flights not here."),) if missing_here else ()
+    return _result(outcome, "III_FLIGHT_DATA_VERIFIED" if outcome == Outcome.SUCCESS else "III_FLIGHT_DATA_VERIFY_FAILED"
+                   if failures else "III_FLIGHT_DATA_VERIFY_WARNINGS", summary, action="verify", args=args,
+                   findings=findings, display="\n".join(render_report(report)), next_actions=actions,
+                   payload={"flights": [f.path for f in chosen], "report": [line.as_dict() for line in report]})
 
 
 def skipped_findings(flights: Sequence[Flight], skipped: dict[str, str]) -> list[Finding]:
@@ -2229,6 +2400,17 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     pull_parser.add_argument("--px4-log-tolerance", type=float, default=PX4_LOG_TOLERANCE_SECONDS, metavar="SECONDS",
                              help="how far a --px4-log UTC time may be from the log's close time (default: 60)")
     mirror(pull_parser)
+
+    verify_parser = subparsers.add_parser(
+        "verify", help="check that flight records here are complete and self-describing: software, parameters, "
+                       "PX4 parameters, message definitions, missions, resources, every process's log, rosbag, "
+                       "PX4 logs; flights on the host not pulled here are reported (any FAIL fails)")
+    verify_parser.set_defaults(func=verify, _iii_mutating=False)
+    verify_parser.add_argument("name", nargs="?", default="latest",
+                               help="the flight id or path, or 'latest' (default: the newest flown flight)")
+    verify_parser.add_argument("--all", action="store_true", help="every flight on the host, flown or not")
+    window(verify_parser)
+    mirror(verify_parser)
 
     px4_logs_parser = subparsers.add_parser(
         "px4-logs", help="PX4's logs: id, close time, size, the flight each belongs to (or 'no flight'), whether "

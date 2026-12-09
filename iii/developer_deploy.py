@@ -120,6 +120,99 @@ def _source_paths(
     return tuple(resolved)
 
 
+def _workspace_version(workspace: Path) -> dict[str, Any]:
+    """The tree being built or deployed (``iii_drone_contracts.software_version``).
+
+    A dirty tree is normal in the field: recorded, never refused.
+    """
+    if not (workspace / ".git").exists():
+        return {"available": False, "error": f"{workspace} is not a git workspace"}
+    try:
+        from iii_drone_contracts.software_version import workspace_version
+    except ImportError as exc:
+        return {"available": False, "error": f"the installed iii_drone_contracts cannot read it ({exc}); "
+                                             "reinstall the CLI"}
+    try:
+        return workspace_version(workspace)
+    except Exception as exc:  # a version that cannot be read never stops a deployment
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+BUILD_STAMP_NAME = "iii-build-stamp.json"
+DEPLOYMENT_STAMP = ".iii-deployment"
+
+
+def _write_build_stamp(cross_install: Path, version: Mapping[str, Any]) -> None:
+    """``install/iii-build-stamp.json``: the tree the install was cross-built from.
+
+    It travels with the install (the install sync), so the Pi's flights name
+    what was built even when a later deployment synchronized another tree.
+    """
+    stamp = {
+        "schema": "iii.build-stamp/v1",
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "built_on": os.uname().nodename,
+        "version": dict(version),
+    }
+    path = cross_install / BUILD_STAMP_NAME
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+# Runs on the Pi with its python3: merges the deployment into the stamp the
+# system daemon copies into every flight (docs/flight-data.md "Software").
+_STAMP_MAIN = r"""
+def _main():
+    import base64, json, os, sys
+    workspace, payload = sys.argv[1], sys.argv[2]
+    deployment = json.loads(base64.b64decode(payload).decode("utf-8"))
+    directory = os.path.join(workspace, ".iii-deployment")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "stamp.json")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            previous = json.load(stream)
+    except (OSError, ValueError):
+        previous = {}
+    stamp = merge_stamp(previous, deployment)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(stamp, indent=1, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    with open(os.path.join(directory, "history.jsonl"), "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(deployment, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    print("deployment stamp:", stamp["deployment"]["version"].get("describe") or "unknown")
+
+_main()
+"""
+
+
+def _deployment_stamp_command(remote_workspace: str, deployment: Mapping[str, Any]) -> str:
+    """The Pi-side command writing ``<workspace>/.iii-deployment/stamp.json``."""
+    import base64
+    import inspect
+
+    from iii_drone_contracts import software_version
+
+    script = (
+        f"from typing import Any, Mapping\nSTAMP_SCHEMA = {software_version.STAMP_SCHEMA!r}\n"
+        + inspect.getsource(software_version.merge_stamp)
+        + _STAMP_MAIN
+    )
+    payload = base64.b64encode(json.dumps(deployment, sort_keys=True).encode("utf-8")).decode("ascii")
+    return shlex.join(["python3", "-c", script, remote_workspace, payload])
+
+
 def _cross_output_dir(environment: Mapping[str, str], workspace: Path) -> Path:
     configured = environment.get("III_CROSS_OUTPUT_DIR")
     if configured:
@@ -493,6 +586,7 @@ _STAGE_ACTIVITY = {
     "Pi peer DNS lookup": "looking up the Pi's addresses",
     "Pi workspace setup": "preparing the Pi workspace",
     "Pi CLI install": "installing the iii CLI on the Pi",
+    "deployment stamp": "writing the deployment stamp on the Pi",
     "restart": "restarting the PX4 link, the system daemon and the Runtime API",
     "boot": "waiting for the system daemon to boot III",
     "parameter sync": "setting the Pi's living parameters to the tracked default",
@@ -658,6 +752,7 @@ def _cross_build(
     results: list[dict[str, Any]],
     dry_run: bool,
     parallel_workers: int | None = None,
+    version: Mapping[str, Any] | None = None,
 ) -> bool:
     """Cross-build the Pi's ARM64 runtime and Micro XRCE-DDS agent on this computer.
 
@@ -695,6 +790,8 @@ def _cross_build(
             "stage": "cross-build output validation",
         })
         return False
+    if not dry_run:
+        _write_build_stamp(cross_install, version if version is not None else _workspace_version(workspace))
     return True
 
 
@@ -788,6 +885,10 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
     target = f"{args.user}@{args.host}"
     remote_workspace = args.remote_workspace.rstrip("/")
     state.update(target=target, remote_workspace=remote_workspace, sources=sources)
+    # The tree this deployment sends (and builds), read before anything runs:
+    # the Pi's flights record it (docs/flight-data.md "Software").
+    version = _workspace_version(workspace) if not dry_run else {"available": False, "error": "dry run"}
+    state["version"] = version
     if not remote_workspace.startswith("/"):
         return CommandResult(
             command="iii deploy dev",
@@ -928,6 +1029,7 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             cross_output=cross_output,
             results=results,
             dry_run=dry_run,
+            version=version,
         ):
             return _result(
                 args,
@@ -1120,6 +1222,32 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             cross_install=cross_install,
         )
 
+    # The deployment stamp, before the restart: the restarted daemon copies it
+    # into every flight. A failure is reported; the deployment goes on.
+    synced = [source.relative_to(workspace).as_posix() for source in sources]
+    excluded = sorted(
+        f"src/{name}" for name in _dirty_source_components(workspace)
+        if not any(path == f"src/{name}" for path in synced)
+    ) if not args.path and not args.build and (workspace / ".git").exists() else []
+    try:
+        from iii_drone_contracts.software_version import deployment_record
+
+        deployment = deployment_record(
+            version,
+            deployed_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            host=os.uname().nodename,
+            user=os.environ.get("USER"),
+            synced_paths=synced + (["install"] if cross_install is not None else []),
+            excluded_dirty=excluded,
+            built=cross_install is not None,
+        )
+        stamp_command = _deployment_stamp_command(remote_workspace, deployment)
+    except ImportError as exc:
+        stamp_command = "printf '%s\\n' " + shlex.quote(
+            f"no deployment stamp: the installed iii_drone_contracts is too old ({exc}); reinstall the CLI"
+        ) + " >&2; exit 32"
+    run_stage(_remote_command(target, stamp_command, ssh_options=ssh_options), "deployment stamp")
+
     # Every deployment ends with freshly started services, so the Pi never
     # runs a mix of old processes and new files. The PX4 link
     # (iii-px4-link.service, docs/flight-data.md) goes first: the daemon and
@@ -1279,6 +1407,7 @@ def build(args: argparse.Namespace) -> CommandResult:
             results=state["results"],
             dry_run=False,
             parallel_workers=getattr(args, "parallel_workers", None),
+            version=_workspace_version(workspace),
         )
     except KeyboardInterrupt:
         results = state["results"]

@@ -402,6 +402,20 @@ def _print_arming(arming: dict | None) -> None:
               f"unless refreshed{told}")
 
 
+def _software_line(software: dict | None) -> str | None:
+    """One line on the software the flights record (the deployment stamp)."""
+    if not isinstance(software, dict) or not software.get("summary"):
+        return None
+    line = f"Software: {software['summary']}"
+    deployed_from = software.get("deployed_from") or {}
+    if software.get("deployed_at"):
+        line += f", deployed {software['deployed_at']}" + (
+            f" from {deployed_from.get('host')}" if isinstance(deployed_from, dict) and deployed_from.get("host") else "")
+    if software.get("build"):
+        line += f"; install built from {software['build']}"
+    return line
+
+
 def _autoboot_line(autoboot: dict | None) -> str | None:
     """One line on the daemon's auto-boot (docs: "Auto-boot"), or None without one."""
     if not isinstance(autoboot, dict) or "enabled" not in autoboot:
@@ -417,6 +431,9 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     autoboot = _autoboot_line(result.get("autoboot"))
     if autoboot:
         print(autoboot)
+    software = _software_line(result.get("software"))
+    if software:
+        print(software)
     if result.get("session_id"):
         print(f"Log session: {result['session_id']} ({result.get('session_dir')})")
     print("\nManaged nodes:")

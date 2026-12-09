@@ -534,9 +534,33 @@ def _real_mark(args, copies):
     return _REAL_MARK(args, copies)
 
 
+def _mcap(topics, *, undefined=()):
+    """A finalized MCAP file's frame: header, a summary with a schema and a
+    channel per topic (no definition for ``undefined``), footer."""
+    import struct
+
+    def text(value):
+        data = value.encode()
+        return struct.pack("<I", len(data)) + data
+
+    def record(opcode, body):
+        return bytes([opcode]) + struct.pack("<Q", len(body)) + body
+
+    magic = b"\x89MCAP0\r\n"
+    head = magic + record(0x01, text("ros2") + text("test"))
+    summary = b""
+    for index, topic in enumerate(topics, start=1):
+        data = b"" if topic in undefined else b"uint8 x\n"
+        summary += record(0x03, struct.pack("<H", index) + text(f"pkg/msg/T{index}") + text("ros2msg")
+                          + struct.pack("<I", len(data)) + data)
+        summary += record(0x04, struct.pack("<HH", index, index) + text(topic) + text("cdr") + struct.pack("<I", 0))
+    footer = record(0x02, struct.pack("<QQI", len(head), 0, 0))
+    return head + summary + footer + magic
+
+
 def _bag(directory, *, start_s, duration_s, topics):
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "rosbag_0.mcap").write_bytes(b"\0" * 100)
+    (directory / "rosbag_0.mcap").write_bytes(_mcap(topics))
     info = {"rosbag2_bagfile_information": {
         "relative_file_paths": ["rosbag_0.mcap"], "message_count": 10 * len(topics),
         "starting_time": {"nanoseconds_since_epoch": int(start_s * 1e9)},
@@ -546,12 +570,39 @@ def _bag(directory, *, start_s, duration_s, topics):
     (directory / "metadata.yaml").write_text(json.dumps(info))
 
 
+# A ULog's header, one parameter in its definitions, then its data section.
+_ULOG = (b"ULog\x01\x12\x35\x01" + b"\0" * 8
+         + bytes([18, 0, ord("P"), 13]) + b"int32_t A_BC" + b"\0" + (1).to_bytes(4, "little")
+         + bytes([3, 0, ord("A")]) + b"\0\0\0")
+
+
+def _complete_record(here, meta, start):
+    """Every part a flight records beside the bag (iii_drone_contracts.flight_record)."""
+    from datetime import datetime, timezone
+
+    meta["profile"] = "opti_track"
+    meta["software"] = {"source": "deploy_stamp", "summary": "abc1234 on main"}
+    (here / "flight.yaml").write_text(json.dumps(meta))
+    (here / "parameters").mkdir()
+    (here / "parameters" / "active.yaml").write_text(json.dumps({
+        "values": {"/a": 1}, "parameter_count": 1, "parameter_set": "tracked/default.yaml",
+        "source_file_sha256": "f" * 64, "revision": 2}))
+    t = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    (here / "timeline.jsonl").write_text(json.dumps(
+        {"t": t, "event": "processes_running", "processes": [{"name": "mission_executor", "pid": 1}]}) + "\n")
+    end = start + 600 if meta.get("ended_at") else start + 100
+    (here / "resources.jsonl").write_text("".join(
+        json.dumps({"t": datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "cpu": {"total": 30.0}, "temp_c": 60.0, "monitor_ms": 2.0}) + "\n"
+        for second in range(int(start), int(end))))
+
+
 def _complete_flight(root, fid, *, px4_state="pulled", cut_off=False):
     from datetime import datetime, timezone
 
     start = datetime.strptime(fid, "%Y-%m-%d_%H-%M-%SZ").replace(tzinfo=timezone.utc).timestamp()
     meta = {"id": fid, "started_at": f"{fid[:10]}T{fid[11:13]}:{fid[14:16]}:{fid[17:19]}Z", "takeoffs": 1,
-            "flown": True, "px4_logs": [{"file": "2026-12-02_10-00-05Z.ulg", "size": 40, "state": px4_state}]}
+            "flown": True, "px4_logs": [{"file": "2026-12-02_10-00-05Z.ulg", "size": len(_ULOG), "state": px4_state}]}
     if cut_off:
         meta["cut_off"] = True
     else:
@@ -565,7 +616,8 @@ def _complete_flight(root, fid, *, px4_state="pulled", cut_off=False):
     (here / "logs" / "journal" / "system_daemon.log").write_text("x\n")
     if px4_state == "pulled":
         (here / "px4").mkdir()
-        (here / "px4" / "2026-12-02_10-00-05Z.ulg").write_bytes(b"\0" * 40)
+        (here / "px4" / "2026-12-02_10-00-05Z.ulg").write_bytes(_ULOG)
+    _complete_record(here, meta, start)
     files = tuple(sorted((str(p.relative_to(here)), p.stat().st_size) for p in here.rglob("*") if p.is_file()))
     return Flight(path=f"opti_track/{fid[:10]}/{fid}", open=False, files=files, size=sum(n for _, n in files),
                   partial=False, meta=meta)
