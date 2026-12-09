@@ -40,6 +40,18 @@ WIFI_REQUIRED = "III_DEVELOPER_HOST_WIFI_REQUIRED"
 WIFI_SLOT_PROFILES = ("real", "opti_track")
 WIFI_SLOT_DIRECTORY = "/etc/iii/wifi"
 WIFI_ACTIVE_FILE = "/etc/netplan/85-iii-wifi.yaml"
+# The direct workstation link: any USB Ethernet adapter on the Pi (Ubuntu names
+# them enx<MAC>), exactly one static IPv4 address, no DHCP, with the ground
+# computer's shared connection (10.42.0.1) as default route and DNS server.
+# These mirror iii_workstation_* in deployment/ansible/vars, which provisioning
+# writes to /etc/netplan/70-iii-workstation.yaml.
+WORKSTATION_INTERFACE_NAME = "enx*"
+WORKSTATION_HOST_ADDRESS = "10.42.0.15"
+WORKSTATION_PREFIX_LENGTH = 24
+WORKSTATION_GATEWAY = "10.42.0.1"
+WORKSTATION_ROUTE_METRIC = 100
+# Published by the Pi (iii-wired-mdns.service) on that link only.
+WIRED_MDNS_NAME = host_resolution.WIRED_HOST
 ROS_DOMAIN_INVALID = "III_DEVELOPER_HOST_ROS_DOMAIN_INVALID"
 # The Runtime API identity provisioning writes (III_RUNTIME_API_ID and
 # III_RUNTIME_API_SYSTEM_ID); the GUI pins it in ~/.config/iii-ground-control.env.
@@ -252,14 +264,26 @@ def _developer_first_boot_user_data() -> str:
 
 
 def _developer_first_boot_network() -> str:
-    return """version: 2
+    """cloud-init network-config for the workstation link: one static address.
+
+    The same link as provisioning's 70-iii-workstation.yaml (same netplan ID),
+    which takes it over from cloud-init on the first `iii host provision`.
+    """
+
+    return f"""version: 2
 ethernets:
   workstation-usb-ethernet:
     match:
-      driver: ax88179_178a
-    addresses: [10.42.0.15/24]
-    dhcp4: true
+      name: "{WORKSTATION_INTERFACE_NAME}"
+    addresses: [{WORKSTATION_HOST_ADDRESS}/{WORKSTATION_PREFIX_LENGTH}]
+    dhcp4: false
     link-local: []
+    routes:
+      - to: default
+        via: {WORKSTATION_GATEWAY}
+        metric: {WORKSTATION_ROUTE_METRIC}
+    nameservers:
+      addresses: [{WORKSTATION_GATEWAY}]
     optional: true
 """
 
@@ -341,7 +365,9 @@ def _run(
 
 # The playbook's last task prints this when it deferred a Wi-Fi switch until
 # after the run (network_baseline): provisioning arrived over the Wi-Fi it changes.
-_WIFI_SWITCH_DEFERRED = re.compile(r"III_WIFI_SWITCH_DEFERRED delay_seconds=(\d+)")
+_NETWORK_SWITCH_DEFERRED = re.compile(
+    r"III_NETWORK_SWITCH_DEFERRED delay_seconds=(\d+) wifi=(true|false) workstation=(true|false)"
+)
 _ANSIBLE_PLAY = re.compile(r"^PLAY \[(.*)\]")
 _ANSIBLE_TASK = re.compile(r"^(?:TASK|RUNNING HANDLER) \[(.*)\]")
 
@@ -643,10 +669,10 @@ def provision(args: argparse.Namespace) -> CommandResult:
         "daemon and the Runtime API were restarted."
     )
     notes: tuple[Finding, ...] = ()
-    switch = _deferred_wifi_switch(args, wifi, result)
+    switch = _deferred_network_switch(args, wifi, result)
     if switch is not None:
         success = f"{success} {switch}"
-        notes = (Finding("III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED", switch, severity="info"),)
+        notes = (Finding("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", switch, severity="info"),)
     if result["returncode"] in {0, None}:
         notes += _follow_gc_pin(args, root, dry_run=dry_run, stream=stream)
     return _direct_result(
@@ -740,32 +766,47 @@ def _follow_gc_pin(
     )
 
 
-def _deferred_wifi_switch(
+def _deferred_network_switch(
     args: argparse.Namespace, wifi: WifiRequest | None, result: Mapping[str, Any]
 ) -> str | None:
-    """What a successful run that deferred the Pi's Wi-Fi switch means for the user."""
+    """What a successful run that deferred the Pi's network switch means for the user.
+
+    Provisioning defers a Wi-Fi change while it runs over that Wi-Fi, and a
+    workstation USB Ethernet link change always (deployment/ansible
+    roles/network_baseline); the Pi applies it after the run.
+    """
 
     if result.get("returncode") != 0:
         return None
-    match = _WIFI_SWITCH_DEFERRED.search(result.get("stdout") or "")
+    match = _NETWORK_SWITCH_DEFERRED.search(result.get("stdout") or "")
     if match is None:
         return None
     delay = int(match[1])
+    wifi_switch, workstation = match[2] == "true", match[3] == "true"
     name = args.host if str(args.host).endswith(".local") else "iii.local"
-    if getattr(args, "remove_wifi", False):
-        return (
+    parts: list[str] = []
+    if wifi_switch and getattr(args, "remove_wifi", False):
+        parts.append(
             f"The Pi leaves its Wi-Fi network about {delay} s after this run; reach it "
-            f"over the workstation USB-Ethernet link at {name}."
+            f"over the workstation USB Ethernet link at {WIRED_MDNS_NAME}."
         )
-    network = (
-        f"Wi-Fi network {wifi.ssid!r}" if wifi is not None
-        else "this profile's stored Wi-Fi network"
-    )
-    return (
-        f"The Pi switches to {network} about {delay} s after this run: connect this "
-        f"computer to that network and find the Pi at {name} or in that network's "
-        "client list (the remembered fallback address belongs to the old network)."
-    )
+    elif wifi_switch:
+        network = (
+            f"Wi-Fi network {wifi.ssid!r}" if wifi is not None
+            else "this profile's stored Wi-Fi network"
+        )
+        parts.append(
+            f"The Pi switches to {network} about {delay} s after this run: connect this "
+            f"computer to that network and find the Pi at {name} or in that network's "
+            "client list (the remembered fallback address belongs to the old network)."
+        )
+    if workstation:
+        parts.append(
+            f"About {delay} s after this run the Pi's workstation USB Ethernet link keeps "
+            f"exactly one address, {WORKSTATION_HOST_ADDRESS} (a DHCP address it held is "
+            f"dropped); on that cable it is {WIRED_MDNS_NAME}, and iii.local resolves to it."
+        )
+    return " ".join(parts) or None
 
 
 def image_write(args: argparse.Namespace) -> CommandResult:
@@ -802,17 +843,23 @@ def image_write(args: argparse.Namespace) -> CommandResult:
     )
 
 
+_HOST_HELP = (
+    "the Pi's name or address (default: %(default)s; "
+    f"{host_resolution.WIRED_HOST} names it on the workstation USB Ethernet cable only)"
+)
+
+
 def initialize(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="host_command")
     inspect_parser = subparsers.add_parser("inspect", help="inspect the Pi over ordinary SSH")
-    inspect_parser.add_argument("--host", default="iii.local")
+    inspect_parser.add_argument("--host", default=host_resolution.DEFAULT_HOST, help=_HOST_HELP)
     inspect_parser.add_argument("--user", default="iii")
     inspect_parser.set_defaults(func=inspect, _iii_mutating=False)
 
     provision_parser = subparsers.add_parser(
         "provision", help="run the writable developer-host Ansible playbook"
     )
-    provision_parser.add_argument("--host", default="iii.local")
+    provision_parser.add_argument("--host", default=host_resolution.DEFAULT_HOST, help=_HOST_HELP)
     provision_parser.add_argument("--user", default="iii")
     provision_parser.add_argument("--profile", choices=("real", "opti_track", "hil"), default="real")
     provision_parser.add_argument(

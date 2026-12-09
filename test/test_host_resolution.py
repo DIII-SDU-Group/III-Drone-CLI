@@ -94,6 +94,20 @@ def test_an_unresolved_name_without_a_remembered_address_is_an_actionable_error(
     message = str(raised.value)
     assert "iii host inspect --host iii.local" in message
     assert "--host <address>" in message
+    # Over the workstation cable the Pi has a second, link-scoped name.
+    assert "--host iii-wired.local or 10.42.0.15" in message
+
+
+def test_the_wired_name_is_resolved_and_remembered_like_any_local_name(monkeypatch):
+    assert host_resolution.DEFAULT_HOST == "iii.local"
+    assert host_resolution.WIRED_HOST == "iii-wired.local"
+    _lookup(monkeypatch, [["10.42.0.15"]])
+
+    resolved = host_resolution.resolve(host_resolution.WIRED_HOST)
+
+    assert resolved.fallback_address is None
+    assert resolved.addresses == ("10.42.0.15",)
+    assert host_resolution.remembered_address("iii-wired.local", path=_record()) == "10.42.0.15"
 
 
 def test_names_other_than_local_are_never_looked_up(monkeypatch):

@@ -456,10 +456,25 @@ def test_first_boot_seed_creates_the_online_developer_account(monkeypatch, tmp_p
     assert "name: iii" in user_data
     assert "NOPASSWD:ALL" in user_data
     assert "ssh-ed25519 AAAA developer" in user_data
-    network = _developer_first_boot_network()
-    assert "driver: ax88179_178a" in network
-    assert "10.42.0.15/24" in network
-    assert "dhcp4: true" in network
+
+
+def test_first_boot_gives_the_workstation_link_exactly_one_address():
+    # Static plus DHCP gave the Pi two addresses on one cable (2026-12-09).
+    import yaml
+
+    network = yaml.safe_load(_developer_first_boot_network())
+    assert network["version"] == 2
+    link = network["ethernets"]["workstation-usb-ethernet"]
+    # Any USB Ethernet adapter (Ubuntu names them enx<MAC>), never one MAC.
+    assert link["match"] == {"name": "enx*"}
+    assert link["addresses"] == ["10.42.0.15/24"]
+    assert link["dhcp4"] is False
+    assert "dhcp6" not in link
+    assert link["link-local"] == []
+    # The ground computer's shared connection stays the route and DNS server.
+    assert link["routes"] == [{"to": "default", "via": "10.42.0.1", "metric": 100}]
+    assert link["nameservers"] == {"addresses": ["10.42.0.1"]}
+    assert link["optional"] is True
 
 
 def test_hil_px4_inspection_requires_hil_ports_and_reports_them(monkeypatch):
@@ -686,10 +701,15 @@ def test_host_provision_reaches_an_unresolved_name_at_its_last_known_address(
     }
 
 
-_DEFERRED_SWITCH_OUTPUT = (
-    "TASK [Report the deferred Wi-Fi switch] ****\n"
-    'ok: [pi.local] => {\n    "msg": "III_WIFI_SWITCH_DEFERRED delay_seconds=15"\n}\n'
-)
+def _deferred_switch_output(*, wifi: bool, workstation: bool) -> str:
+    return (
+        "TASK [Report the deferred network switch] ****\n"
+        'ok: [pi.local] => {\n    "msg": "III_NETWORK_SWITCH_DEFERRED delay_seconds=15 '
+        f'wifi={str(wifi).lower()} workstation={str(workstation).lower()}"\n}}\n'
+    )
+
+
+_DEFERRED_SWITCH_OUTPUT = _deferred_switch_output(wifi=True, workstation=False)
 
 
 def _ansible_output_run(stdout: str, probe: str = "III_WIFI_SLOT_PRESENT\n"):
@@ -716,10 +736,11 @@ def test_a_deferred_wifi_switch_names_the_new_network(monkeypatch, tmp_path):
     assert status == 0, result
     assert result["outcome"] == "success"
     assert [(f["code"], f["severity"]) for f in result["findings"]] == [
-        ("III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED", "info")
+        ("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", "info")
     ]
     note = result["findings"][0]["message"]
     assert f"Wi-Fi network {TEST_SSID!r} about 15 s after this run" in note
+    assert "USB Ethernet" not in note
     assert "connect this computer to that network" in note
     assert "pi.local" in note and "client list" in note
     assert "fallback address belongs to the old network" in note
@@ -737,7 +758,40 @@ def test_a_deferred_switch_to_the_stored_wifi_client_is_rendered_as_a_note(monke
     text = output.getvalue()
     assert "Notes:" in text
     assert "this profile's stored Wi-Fi network about 15 s after this run" in text
-    assert "[III_DEVELOPER_HOST_WIFI_SWITCH_DEFERRED]" in text
+    assert "[III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED]" in text
+
+
+def test_a_deferred_workstation_link_change_names_the_one_wired_address(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(
+        ["--profile", "hil"],
+        monkeypatch,
+        run=_ansible_output_run(_deferred_switch_output(wifi=False, workstation=True)),
+    )
+    assert status == 0, result
+    assert [(f["code"], f["severity"]) for f in result["findings"]] == [
+        ("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", "info")
+    ]
+    note = result["findings"][0]["message"]
+    assert "About 15 s after this run" in note
+    assert "exactly one address, 10.42.0.15" in note
+    assert "iii-wired.local" in note
+    assert "Wi-Fi" not in note
+    assert note in result["summary"]
+
+
+def test_a_wifi_and_workstation_switch_deferred_together_name_both(monkeypatch, tmp_path):
+    _provision_workspace(monkeypatch, tmp_path)
+    status, result, _ = _provision(
+        ["--profile", "opti_track"],
+        monkeypatch,
+        run=_ansible_output_run(_deferred_switch_output(wifi=True, workstation=True)),
+    )
+    assert status == 0, result
+    (finding,) = result["findings"]
+    assert "this profile's stored Wi-Fi network about 15 s after this run" in finding["message"]
+    assert "exactly one address, 10.42.0.15" in finding["message"]
+
 
 
 def test_provisioning_without_a_deferred_switch_is_unchanged(monkeypatch, tmp_path):

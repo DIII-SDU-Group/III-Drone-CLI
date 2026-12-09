@@ -10,6 +10,14 @@ SSH host-key checking stays strict: SSH connects to the remembered address with
 ``HostKeyAlias=<the .local name>``, so the address must present the key already
 known for that name. Names that are not ``.local`` (plain hostnames, IP
 addresses) are left to SSH and the operating system unchanged.
+
+The Pi answers to two names. ``iii.local`` (:data:`DEFAULT_HOST`, the default
+``--host``) is Avahi's host name on every interface the Pi has. On the
+workstation USB Ethernet cable it also publishes ``iii-wired.local``
+(:data:`WIRED_HOST`) with that link's one address, ``10.42.0.15``: pass
+``--host iii-wired.local`` to make a command take the cable, for example while
+the Pi is also on Wi-Fi. It is resolved and remembered like any other
+``.local`` name; SSH knows the Pi's host key under each name separately.
 """
 
 from __future__ import annotations
@@ -29,6 +37,8 @@ from typing import Any, Callable, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit, urlunsplit
 
 
+DEFAULT_HOST = "iii.local"
+WIRED_HOST = "iii-wired.local"
 RECORD_SCHEMA = "iii.host-addresses/v1"
 RESOLVE_ATTEMPTS = 2
 RETRY_DELAY_SECONDS = 1.5
@@ -47,7 +57,8 @@ class HostResolutionError(RuntimeError):
             f"{host} did not resolve (mDNS) and this computer has no last known "
             f"address for it. Retry once the Pi has finished booting (for example "
             f"'iii host inspect --host {host}'; a successful lookup is remembered), "
-            "or pass the Pi's IPv4 address with --host <address>."
+            "or pass the Pi's IPv4 address with --host <address> (on the workstation "
+            f"USB Ethernet cable: --host {WIRED_HOST} or 10.42.0.15)."
         )
 
 

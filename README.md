@@ -34,6 +34,11 @@ remembered address they are refused with `III_HOST_UNRESOLVED`; pass the Pi's
 IPv4 address with `--host`. See the workspace's
 `docs/ground-computer-installation.md`.
 
+`iii.local` stays the default `--host`. On the workstation USB Ethernet cable
+the Pi also publishes `iii-wired.local` (that link only, address `10.42.0.15`);
+`--host iii-wired.local` makes a command take the cable while the Pi is also
+on Wi-Fi. See the workspace's `docs/host-provisioning.md`.
+
 `iii deploy dev` uses normal SSH and rsync to synchronize the clean direct
 children of `src/`, plus `setup/`, `scripts/`, `tools/`, and `deployment/`, into
 `/home/iii/ws`. By default, source-only deploys leave dirty source components
