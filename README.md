@@ -52,7 +52,12 @@ connecting or copying.
 Human `deploy dev` runs print the target, workspace, and plan first, followed
 by a `[start]` and a `[done]`/`[fail]` line with the elapsed time for each
 stage: the cross-build, Pi workspace setup, source sync, install sync, Pi CLI
-installation, and restart. After syncing, deployment installs
+installation, restart, and boot: the restarted system daemon boots III by
+itself on a provisioned Pi (never the stack) and the deployment waits up to
+180 s for that and reports it (booted, held down by an operator shutdown,
+auto-boot off, or not booted with the reason, which fails the deployment).
+With `--parameters defaults` a "vehicle reading" wait and the parameter sync
+follow (the workspace's `docs/build-and-environments.md`). After syncing, deployment installs
 `/usr/local/bin/iii` and `$HOME/.local/bin/iii` for the SSH login as links to
 the workspace entry point (`/home/iii/.local/bin/iii` for the default account),
 then verifies `iii --help` over SSH before any requested restart.
@@ -172,10 +177,11 @@ iii config adopt --profile opti_track --host iii.local \
 
 `iii config sync --profile P --mode defaults` writes this checkout's tracked
 default into the runtime host's living default set (after saving the replaced
-set as `snapshots/pre_sync_*.yaml`) and selects it. With III running it goes
-through the configuration server like a GUI Apply: runtime-changeable values
-apply at once, boot-only values when their node starts next; with III shut
-down it writes the files. On `real` and `opti_track` it is refused unless PX4
+set as `snapshots/pre_sync_*.yaml`) and selects it. With the stack started it
+goes through the configuration server like a GUI Apply: runtime-changeable
+values apply at once, boot-only values when their node starts next; with III
+shut down, or booted with the stack stopped (the state after every daemon
+start on a Pi), it writes the files; a configured but inactive server refuses. On `real` and `opti_track` it is refused unless PX4
 reports the aircraft disarmed; `--force` passes only a vehicle state that
 cannot be read, never an armed one (section 7.1 of
 `docs/configuration-system.md`).

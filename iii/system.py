@@ -184,6 +184,16 @@ def _ensure_local_daemon() -> "DaemonClient":
     return client
 
 
+def _local_autoboot(client) -> dict | None:
+    """The local daemon's auto-boot state, or None (an older daemon, no answer)."""
+    try:
+        result = client._request({"command": "autoboot"}, timeout_sec=10.0)
+    except Exception:  # noqa: BLE001 - only a note
+        return None
+    autoboot = result.get("autoboot") if isinstance(result, dict) else None
+    return autoboot if isinstance(autoboot, dict) else None
+
+
 def _systemd_service_name() -> str:
     return os.environ.get("III_SYSTEMD_DAEMON_SERVICE", "iii-system-daemon.service")
 
@@ -392,9 +402,21 @@ def _print_arming(arming: dict | None) -> None:
               f"unless refreshed{told}")
 
 
+def _autoboot_line(autoboot: dict | None) -> str | None:
+    """One line on the daemon's auto-boot (docs: "Auto-boot"), or None without one."""
+    if not isinstance(autoboot, dict) or "enabled" not in autoboot:
+        return None
+    switch = "on" if autoboot.get("enabled") else "off"
+    detail = autoboot.get("detail") or autoboot.get("state")
+    return f"Auto-boot: {switch} - {detail}"
+
+
 def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     print(f"Booted: {result['booted']}")
     print(f"Profile: {result.get('profile')}")
+    autoboot = _autoboot_line(result.get("autoboot"))
+    if autoboot:
+        print(autoboot)
     if result.get("session_id"):
         print(f"Log session: {result['session_id']} ({result.get('session_dir')})")
     print("\nManaged nodes:")
@@ -471,6 +493,9 @@ def start(args):
     except RuntimeError as exc:
         if str(exc) == "System is not booted.":
             print('System is not booted. Use "iii system boot" first.')
+            note = _autoboot_line(_local_autoboot(client))
+            if note:
+                print(note)
             exit(1)
         raise
     _print_result_summary(result, operation="start")
@@ -672,6 +697,11 @@ def shutdown(args):
         print(result["error"])
     elif result["success"] and not result.get("message"):
         print("System runtime shutdown complete.")
+    if result["success"]:
+        autoboot = _local_autoboot(client)
+        if autoboot is not None and autoboot.get("provisioned_profile"):
+            print("III stays down, also through daemon restarts, deployments and power-on, "
+                  'until "iii system boot".')
     should_kill_session = (
         result["success"] and not args.keep_session and not args.select_nodes
     )
@@ -729,12 +759,59 @@ def boot(args):
             'System already booted. Use "iii system attach" to attach to the tmux session.'
         )
         exit(0)
+    if response.get("booted") and "boot_entities" not in response:
+        # Booted before this command, e.g. by the daemon's auto-boot.
+        print("System already booted; opening its tmux session.")
     if session_running:
         tmux_handler.kill_session(session_spec["session_name"])
     if not tmux_handler.session_running(session_spec["session_name"]):
         success = tmux_handler.start(session_spec, attach=args.attach)
         exit(0 if success else 1)
     exit(1)
+
+
+def autoboot(args):
+    """``iii system autoboot [on|off|status]``: the daemon's auto-boot switch."""
+    action = getattr(args, "autoboot_action", None) or "status"
+    if _configuration() == "host":
+        success = _host_forward("/home/iii/.local/bin/iii system autoboot", [action])
+        exit(0 if success else 1)
+    if _configuration() == "remote":
+        if action != "status":
+            print(
+                "The auto-boot switch is set on the runtime host: run `iii system autoboot "
+                f"{action}` there (a ground computer routes it over SSH)."
+            )
+            exit(1)
+        response = _remote_command(RUNTIME_STATUS)
+        if not response.get("accepted"):
+            _print_remote_rejection(response)
+            exit(1)
+        line = _autoboot_line(_remote_daemon_result(response).get("autoboot"))
+        print(line or "The runtime's system daemon reports no auto-boot.")
+        exit(0 if line else 1)
+
+    client = _local_client()
+    if not client.ping():
+        print("System daemon not running.")
+        exit(1)
+    request: dict = {"command": "autoboot"}
+    if action in ("on", "off"):
+        request["enabled"] = action == "on"
+    try:
+        result = client._request(request, timeout_sec=10.0)
+    except RuntimeError as exc:
+        print(str(exc))
+        exit(1)
+    state = result.get("autoboot") or {}
+    print(_autoboot_line(state) or "The system daemon reports no auto-boot.")
+    if action == "on":
+        print("It takes effect at the next daemon start; boot now with \"iii system boot\".")
+    elif action == "off":
+        print("III is not booted at the next daemon start; a pending retry was cancelled.")
+    if state.get("operator_shutdown") and state.get("enabled"):
+        print('An operator shutdown holds III down until "iii system boot".')
+    exit(0)
 
 
 def attach(args):
@@ -1070,6 +1147,26 @@ def initialize(parser):
         "--profile",
         choices=("sim", "real", "opti_track", "hil"),
         help="explicit cold runtime profile for this boot only",
+    )
+
+    autoboot_parser = subparsers.add_parser(
+        "autoboot",
+        help="Shows or switches auto-boot: the daemon boots III (never the stack) when it starts",
+        description=(
+            "On a provisioned Pi (real, opti_track, hil) the system daemon boots III whenever it "
+            "starts: power-on, a daemon restart, iii deploy dev, iii host provision. It never "
+            "starts the stack. An explicit iii system shutdown holds III down until the next "
+            "iii system boot. The switch is kept on the Pi and takes effect at the next daemon start."
+        ),
+    )
+    # A persisted switch read at the next daemon start, no operation plan.
+    autoboot_parser.set_defaults(func=autoboot, _iii_mutating=False)
+    autoboot_parser.add_argument(
+        "autoboot_action",
+        nargs="?",
+        choices=("on", "off", "status"),
+        default="status",
+        help="on (the default), off, or status (show it)",
     )
 
     attach_parser = subparsers.add_parser(

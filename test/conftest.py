@@ -26,6 +26,15 @@ def _vehicle_gate_allows(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pi_boots(monkeypatch):
+    """Unit tests have no Pi: provisioning reads no boot state; tests of the wait replace this."""
+
+    from iii import host
+
+    monkeypatch.setattr(host, "_boot_wait", lambda *args, **kwargs: (None, False))
+
+
+@pytest.fixture(autouse=True)
 def _host_names_resolve(monkeypatch, tmp_path):
     """Unit tests have no mDNS: .local names resolve, the record stays private."""
 

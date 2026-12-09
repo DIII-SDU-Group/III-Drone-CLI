@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from iii import deploy_missions, vehicle_gate
+from iii import deploy_missions, runtime_boot, vehicle_gate
 from iii.__main__ import build_parser
 from iii.runner import inventory_parser
 
@@ -96,6 +96,11 @@ def remote(monkeypatch, pi):
         if script == deploy_missions.RESTART:
             calls["restart"] += 1
             return subprocess.CompletedProcess(script, 0, "", "")
+        if script == runtime_boot.wait_command():
+            calls["boot_wait"] = calls.get("boot_wait", 0) + 1
+            report = {"booted": True, "autoboot": {"state": "booted", "settled": True,
+                                                   "provisioned_profile": "opti_track", "detail": "booted"}}
+            return subprocess.CompletedProcess(script, 0, json.dumps(report) + "\n", "")
         return subprocess.run(["bash", "-c", script], capture_output=True, text=not capture_bytes)
 
     def rsync(_args, source, remote_path):
@@ -186,6 +191,11 @@ def test_a_changed_tree_is_installed_with_a_backup_and_a_restart(pi, checkout, r
     assert (backup / "mission_catalog_variants/qualified/catalog.json").is_file()
     assert not list(share.glob(".catalog-staging-*"))
     assert remote["restart"] == 1
+    # The restarted daemon boots III by itself; the install waits for it.
+    assert remote["boot_wait"] == 1
+    assert result.payload["boot"]["booted"] is True
+    assert "III is booted with the stack stopped" in result.summary
+    assert result.next_actions[0].command[:3] == ("iii", "system", "start")
     # The Pi's source copy follows its install.
     synced = pi / deploy_missions.MISSION_SOURCE / HOVER_TREE
     assert synced.read_bytes() == tree.read_bytes()

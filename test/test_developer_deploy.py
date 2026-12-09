@@ -843,7 +843,8 @@ def test_ctrl_c_before_receipt_write_retries_atomic_interrupted_receipt(monkeypa
     assert result.code == "III_DEVELOPER_DEPLOY_INTERRUPTED"
     receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
     assert receipt["interrupted_stage"] == "final receipt"
-    assert [entry["returncode"] for entry in receipt["commands"][:-1]] == [0, 0, 0, 0]
+    # workspace setup, sync, CLI install, restart, auto-boot wait
+    assert [entry["returncode"] for entry in receipt["commands"][:-1]] == [0, 0, 0, 0, 0]
     assert receipt["commands"][-1]["stage"] == "final receipt"
 
 
@@ -877,7 +878,7 @@ def test_ctrl_c_after_receipt_commit_replaces_success_with_single_interrupted_re
     assert len(list(receipts.glob("developer-deploy-*.json"))) == 1
     receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
     assert receipt["interrupted_stage"] == "final receipt"
-    assert [entry["returncode"] for entry in receipt["commands"]] == [0, 0, 0, 0, 130]
+    assert [entry["returncode"] for entry in receipt["commands"]] == [0, 0, 0, 0, 0, 130]
 
 
 @pytest.mark.parametrize("interrupt_on_append", [1, 2])
@@ -1344,7 +1345,7 @@ def test_every_deployment_restarts_the_daemon_and_the_runtime_api(monkeypatch, t
     result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", restart=False))
 
     assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
-    restart = calls[-1][-1]
+    restart = calls[-2][-1]  # the auto-boot wait follows
     assert "systemctl restart iii-system-daemon.service iii-runtime-api.service" in restart
     # The PX4 link unit is installed and (re)started before its clients.
     assert "deployment/systemd/iii-px4-link.service /etc/systemd/system/iii-px4-link.service" in restart
@@ -1385,8 +1386,12 @@ def test_parameters_defaults_sends_the_tracked_default_and_syncs_after_the_resta
     assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
     # The source default travels although the selected paths leave it out.
     assert any(f"{tracked}/" in call for call in calls)
-    assert "systemctl restart" in calls[-2][-1]
+    assert "systemctl restart" in calls[-3][-1]
+    # Between them, the wait for the restarted daemon's auto-boot.
+    assert "python3 -c" in calls[-2][-1]
     sync = calls[-1][-1]
+    # Profile hil flies the simulated PX4: no vehicle reading, no --force.
+    assert "--force" not in sync
     assert "config sync" in sync and "--mode defaults" in sync
     assert "--confirm --non-interactive" in sync
     # The Pi's own provisioned profile is the one that is synchronized.
@@ -1467,7 +1472,7 @@ def test_a_forced_deployment_over_wifi_warns_and_reports_the_link(monkeypatch, t
     assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
     assert result.outcome.value == "warning" and result.exit_code == 10
     assert "overridden by --force" in result.summary
-    assert "systemctl restart iii-system-daemon.service" in calls[-1][-1]
+    assert "systemctl restart iii-system-daemon.service" in calls[-2][-1]
     forced = [f for f in result.findings if f.code == vehicle_gate.GATE_FORCED]
     assert forced and forced[0].severity == "warning" and "wlan0 (Wi-Fi)" in forced[0].message
     rendered = json.loads(result.render_json())

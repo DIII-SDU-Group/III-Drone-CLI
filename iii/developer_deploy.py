@@ -21,8 +21,9 @@ import tempfile
 from time import monotonic, sleep as _sleep, time_ns
 from typing import Any, Mapping, Sequence
 
-from . import deploy_progress, host_resolution, vehicle_gate
+from . import deploy_progress, host_resolution, runtime_boot, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
+from .runtime_api_client import RuntimeApiClient
 
 
 def _workspace() -> Path:
@@ -493,12 +494,18 @@ _STAGE_ACTIVITY = {
     "Pi workspace setup": "preparing the Pi workspace",
     "Pi CLI install": "installing the iii CLI on the Pi",
     "restart": "restarting the PX4 link, the system daemon and the Runtime API",
+    "boot": "waiting for the system daemon to boot III",
     "parameter sync": "setting the Pi's living parameters to the tracked default",
 }
 
 
-def _parameter_sync_command(remote_workspace: str) -> str:
-    """Set the provisioned profile's living parameters to the tracked default on the Pi."""
+def _parameter_sync_command(remote_workspace: str, *, force: bool = False) -> str:
+    """Set the provisioned profile's living parameters to the tracked default on the Pi.
+
+    ``force`` only when no fresh vehicle reading arrived after the restart
+    (``runtime_boot.wait_for_parameter_gate``); ``iii config sync --force``
+    still refuses an aircraft reported armed or in flight.
+    """
 
     workspace = shlex.quote(remote_workspace)
     return "bash -lc " + shlex.quote(
@@ -508,11 +515,7 @@ def _parameter_sync_command(remote_workspace: str) -> str:
         f'source {workspace}/setup/setup_"$profile".bash; '
         "export CLI_CONFIGURATION=dev; "
         f'exec {workspace}/tools/III-Drone-CLI/bin/iii config sync --profile "$profile" '
-        # The deployment's own gate found the aircraft disarmed (or its state
-        # unreadable, under --force) just before the restart, and the freshly
-        # restarted Runtime API may not report the vehicle yet. --force still
-        # never passes an aircraft reported armed or in flight.
-        "--mode defaults --force --confirm --non-interactive"
+        "--mode defaults " + ("--force " if force else "") + "--confirm --non-interactive"
     )
 
 
@@ -897,7 +900,11 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             ssh_options=ssh_options,
             api_host=peer,
         )
-        state.update(current_stage=None, vehicle_gate=gate.as_dict())
+        state.update(
+            current_stage=None,
+            vehicle_gate=gate.as_dict(),
+            vehicle_gate_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        )
         if progress is not None:
             progress.write(
                 f"[{'done' if gate.allowed else 'fail'}] {stage}: {gate.reason}\n"
@@ -1134,15 +1141,29 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
             _remote_command(target, restart_command, ssh_options=ssh_options), "restart"
         )
 
-    if getattr(args, "parameters", "keep") == "defaults" and results[-1]["returncode"] in {0, None}:
-        # The restart left the system down, so the command writes the living
-        # files directly. It snapshots what it replaces.
+    if results[-1]["returncode"] in {0, None}:
+        # The restarted daemon boots III by itself on a provisioned Pi
+        # (auto-boot, never the stack); wait until that has settled.
         run_stage(
-            _remote_command(
-                target, _parameter_sync_command(remote_workspace), ssh_options=ssh_options
-            ),
-            "parameter sync",
+            _remote_command(target, runtime_boot.wait_command(), ssh_options=ssh_options), "boot"
         )
+
+    if getattr(args, "parameters", "keep") == "defaults" and results[-1]["returncode"] in {0, None}:
+        # A fresh vehicle reading decides how the sync runs (see
+        # _parameter_gate); it snapshots what it replaces.
+        parameter_gate = _parameter_gate(
+            args, state, peer=peer, dry_run=dry_run, progress=progress
+        )
+        state["parameter_gate"] = parameter_gate.as_dict()
+        if parameter_gate.decision != runtime_boot.BLOCK:
+            run_stage(
+                _remote_command(
+                    target,
+                    _parameter_sync_command(remote_workspace, force=parameter_gate.force),
+                    ssh_options=ssh_options,
+                ),
+                "parameter sync",
+            )
 
     state["current_stage"] = "final receipt"
     return _result(
@@ -1155,6 +1176,59 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         results,
         cross_install=cross_install,
     )
+
+
+def _parameter_gate(
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    *,
+    peer: str | None,
+    dry_run: bool,
+    progress: Any = None,
+) -> runtime_boot.ParameterGate:
+    """How the parameter sync after the restart runs: without --force, with it, or not at all.
+
+    On ``real`` and ``opti_track`` it waits (bounded) for the DDS agent and a
+    fresh vehicle reading through the Pi's Runtime API, the source of the
+    vehicle gate and of ``iii config sync``. Virtual profiles fly a simulated
+    PX4: the sync's own gate passes them without a reading.
+    """
+
+    profile = ((state.get("vehicle_gate") or {}).get("provisioned_profile"))
+    if dry_run:
+        return runtime_boot.ParameterGate(runtime_boot.SYNC, "preview: no vehicle reading was taken")
+    if profile not in runtime_boot.GATED_PROFILES:
+        return runtime_boot.ParameterGate(
+            runtime_boot.SYNC, f"profile {profile} flies no physical aircraft; no vehicle reading is needed"
+        )
+    boot = runtime_boot.from_results(state.get("results"))
+    api_host = peer or host_resolution.connect_address(args.host)
+    port = os.environ.get("III_RUNTIME_API_PORT", "8765")
+    client = RuntimeApiClient(base_url=f"http://{api_host}:{port}", timeout_seconds=8.0)
+    state["current_stage"] = "vehicle reading"
+    if progress is not None:
+        progress.write(
+            f"[start] vehicle reading: waiting up to {runtime_boot.VEHICLE_WAIT_SECONDS:.0f} s for "
+            "the DDS agent and a fresh vehicle reading\n"
+        )
+        progress.flush()
+    gate = runtime_boot.wait_for_parameter_gate(
+        client, booted=bool(boot and boot.booted), progress=progress
+    )
+    if gate.force:
+        gate = runtime_boot.ParameterGate(
+            gate.decision,
+            f"{gate.reason}; the deploy's own disarmed-and-landed check from "
+            f"{state.get('vehicle_gate_at') or 'before the restart'} stands, so the sync ran with --force",
+            gate.waited_seconds,
+            gate.reading,
+        )
+    state["current_stage"] = None
+    if progress is not None:
+        verdict = {runtime_boot.SYNC: "done", runtime_boot.FORCE: "done", runtime_boot.BLOCK: "fail"}
+        progress.write(f"[{verdict[gate.decision]}] vehicle reading: {gate.reason}\n")
+        progress.flush()
+    return gate
 
 
 def build(args: argparse.Namespace) -> CommandResult:
@@ -1491,6 +1565,8 @@ def _result(
         "cross_install": str(cross_install) if cross_install is not None else None,
         "restart": True,
         "vehicle_gate": (state or {}).get("vehicle_gate"),
+        "boot": _boot_dict(results, dry_run),
+        "parameter_gate": (state or {}).get("parameter_gate"),
         "interrupted_stage": interrupted_stage,
         "commands": list(results),
     }
@@ -1510,12 +1586,31 @@ def _result(
     )
     gate = (state or {}).get("vehicle_gate")
     gate_findings = vehicle_gate.gate_findings(gate)
+    boot = None if dry_run else runtime_boot.from_results(results)
+    parameter_gate = (state or {}).get("parameter_gate")
+    gate_findings = (
+        gate_findings + runtime_boot.findings(boot) + _parameter_gate_findings(parameter_gate)
+    )
     payload = {
         "receipt": str(receipt_path),
         "commands": list(results),
         "totals": totals,
         "vehicle_gate": gate,
+        "boot": boot.as_dict() if boot is not None else None,
+        "parameter_gate": parameter_gate,
     }
+    host = target.rsplit("@", 1)[-1]
+    follow_up = runtime_boot.next_actions(boot, host)
+    blocked = isinstance(parameter_gate, Mapping) and parameter_gate.get("decision") == runtime_boot.BLOCK
+    if blocked:
+        follow_up = (
+            NextAction(
+                ("iii", "config", "sync", "--host", host, "--mode", "defaults"),
+                "Set the living parameters to the tracked default once the aircraft is disarmed and landed.",
+                mutating=True,
+            ),
+            *follow_up,
+        )
     if failed is not None:
         failure_detail = " ".join(failed.get("stderr", "").strip().splitlines()[-1:])
         command_status = (
@@ -1543,12 +1638,12 @@ def _result(
             evidence=(str(receipt_path),),
             payload_schema="iii.developer-deploy-receipt/v1",
             payload=payload,
-            next_actions=(next_action,),
+            next_actions=(*follow_up, next_action),
         )
     forced = vehicle_gate.forced(gate)
     return CommandResult(
         command="iii deploy dev",
-        outcome=Outcome.WARNING if forced else Outcome.SUCCESS,
+        outcome=Outcome.WARNING if forced or blocked else Outcome.SUCCESS,
         summary=(
             "Developer deployment preview completed; no remote command was run."
             if dry_run
@@ -1558,6 +1653,9 @@ def _result(
                 else "Developer workspace synchronized directly over SSH."
             )
             + (" The restart gate was overridden by --force." if forced else "")
+            + runtime_boot.summary(boot)
+            + (" The parameter sync was blocked: the code is deployed, the living parameters "
+               "were not written." if blocked else "")
         ),
         code="III_DEVELOPER_DEPLOY_PREVIEW" if dry_run else "III_DEVELOPER_DEPLOY_COMPLETED",
         target=target,
@@ -1565,5 +1663,36 @@ def _result(
         evidence=(str(receipt_path),),
         payload_schema="iii.developer-deploy-receipt/v1",
         payload=payload,
-        next_actions=(next_action,),
+        next_actions=(*follow_up, next_action),
     )
+
+
+def _boot_dict(results: Sequence[Mapping[str, Any]], dry_run: bool) -> dict[str, Any] | None:
+    report = None if dry_run else runtime_boot.from_results(results)
+    return report.as_dict() if report is not None else None
+
+
+def _parameter_gate_findings(parameter_gate: Any) -> tuple[Finding, ...]:
+    """What the parameter sync after the restart was based on."""
+
+    if not isinstance(parameter_gate, Mapping):
+        return ()
+    decision = parameter_gate.get("decision")
+    reading = parameter_gate.get("reading")
+    reason = str(parameter_gate.get("reason") or "")
+    if decision == runtime_boot.BLOCK:
+        return (Finding(
+            "III_DEVELOPER_DEPLOY_PARAMETERS_BLOCKED",
+            f"The parameter sync was not run: {reason} ({reading}). The code is deployed; "
+            "set the parameters with iii config sync --mode defaults once the aircraft is "
+            "disarmed and landed.",
+            severity="warning",
+        ),)
+    if decision == runtime_boot.FORCE:
+        return (Finding("III_DEVELOPER_DEPLOY_PARAMETERS_FORCED", reason, severity="warning"),)
+    return (Finding(
+        "III_DEVELOPER_DEPLOY_PARAMETERS_CHECKED",
+        f"The parameter sync ran without --force: {reason}"
+        + (f" ({reading})" if reading else "") + ".",
+        severity="info",
+    ),)

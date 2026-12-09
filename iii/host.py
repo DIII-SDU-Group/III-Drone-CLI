@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import gc, gc_pin, host_resolution, vehicle_gate
+from . import gc, gc_pin, host_resolution, runtime_boot, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -506,6 +506,8 @@ def _direct_result(
     dry_run: bool = False,
     notes: Sequence[Finding] = (),
     gate: vehicle_gate.RestartGate | None = None,
+    boot: runtime_boot.BootReport | None = None,
+    boot_failed: bool = False,
 ) -> CommandResult:
     failed = result["returncode"] not in {0, None}
     preview = dry_run and not failed
@@ -514,9 +516,11 @@ def _direct_result(
     payload: dict[str, Any] = {"command": dict(result)}
     if gate is not None:
         payload["vehicle_gate"] = gate.as_dict()
+    if boot is not None:
+        payload["boot"] = boot.as_dict()
     return CommandResult(
         command=command,
-        outcome=Outcome.FAILED if failed else Outcome.WARNING if forced else Outcome.SUCCESS,
+        outcome=Outcome.FAILED if failed else Outcome.WARNING if forced or boot_failed else Outcome.SUCCESS,
         summary=(
             failure
             if failed
@@ -541,9 +545,27 @@ def _direct_result(
         payload_schema="iii.developer-host-command/v1",
         payload=payload,
         next_actions=(
+            *(runtime_boot.next_actions(boot, host) if not failed else ()),
             NextAction(("iii", "host", "inspect", "--host", host), "Inspect the developer host."),
         ),
     )
+
+
+def _boot_wait(args: argparse.Namespace, target: str) -> tuple[runtime_boot.BootReport | None, bool]:
+    """Wait for the restarted daemon's auto-boot: (report, whether III failed to boot)."""
+
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+               *host_resolution.ssh_options(args.host), target, runtime_boot.wait_command()]
+    try:
+        completed = subprocess.run(command, check=False, capture_output=True, text=True,
+                                   timeout=runtime_boot.WAIT_SECONDS + 60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return runtime_boot.BootReport("unknown", None, f"the boot state could not be read: {exc}"), True
+    report = runtime_boot.parse(completed.stdout)
+    if report is None:
+        detail = (completed.stderr.strip().splitlines() or [f"ssh exited {completed.returncode}"])[-1]
+        return runtime_boot.BootReport("unknown", None, f"the boot state could not be read: {detail}"), True
+    return report, completed.returncode != 0
 
 
 def inspect(args: argparse.Namespace) -> CommandResult:
@@ -675,6 +697,17 @@ def provision(args: argparse.Namespace) -> CommandResult:
         notes = (Finding("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", switch, severity="info"),)
     if result["returncode"] in {0, None}:
         notes += _follow_gc_pin(args, root, dry_run=dry_run, stream=stream)
+    boot, boot_failed = None, False
+    if result["returncode"] == 0 and not dry_run and switch is None:
+        # The restarted daemon boots III by itself (auto-boot, never the stack).
+        # After a deferred Wi-Fi switch the Pi is about to leave this network:
+        # `iii system status` shows the boot once reconnected.
+        if stream is not None:
+            stream.write("Waiting for the system daemon to boot III ...\n")
+            stream.flush()
+        boot, boot_failed = _boot_wait(args, target)
+        notes += runtime_boot.findings(boot)
+        success += runtime_boot.summary(boot)
     return _direct_result(
         command="iii host provision",
         target=target,
@@ -684,6 +717,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
         failure="Developer host provisioning stopped; inspect the plain Ansible output.",
         dry_run=dry_run,
         gate=gate,
+        boot=boot,
+        boot_failed=boot_failed,
     )
 
 

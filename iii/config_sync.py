@@ -18,8 +18,10 @@ Two ways to write, chosen on the runtime host:
   live; boot-only values are persisted and pending until their node starts;
   the server saves the replaced default as a snapshot, writes the living
   default set and selects it in one transaction, compensated on failure;
-- no configuration server runs (III shut down), or it runs another profile:
-  the living files are written directly, since nothing writes them back.
+- no configuration server is active (III shut down, or booted with the stack
+  stopped, as after every daemon start), or it runs another profile: the
+  living files are written directly, since nothing writes them back; a
+  configured but inactive server is refused.
 
 Arming is held at III's arming authority while either writes: the Runtime
 API's sync route holds it around the server's batch, and the file write asks
@@ -210,19 +212,82 @@ def _selector_scope(environment: Mapping[str, str], profile: str) -> str:
     return descriptor.selector_scope
 
 
-def stack_running() -> bool:
-    """Whether a configuration server process runs on this host.
+CONFIGURATION_SERVER = "configuration_server"
+# After a boot the daemon learns a node's lifecycle state within one state
+# sweep (8 s); wait that long for an unknown one.
+LIFECYCLE_SETTLE_SECONDS = 20.0
 
-    The server holds the living values of its profile in memory and writes
-    them back, so its profile's living set is then written through it, never
-    underneath it.
-    """
 
+def _server_process_runs() -> bool:
     completed = subprocess.run(
         ["pgrep", "-f", "configuration_server"], check=False, capture_output=True, text=True
     )
     own = {str(os.getpid()), str(os.getppid())}
     return any(pid.strip() and pid.strip() not in own for pid in completed.stdout.splitlines())
+
+
+def _daemon_status() -> dict[str, Any] | None:
+    """This host's system daemon status, or None when there is no daemon to ask."""
+
+    try:
+        from .system_client import DaemonClient
+
+        client = DaemonClient()
+        if not client.ping():
+            return None
+        status = client._request({"command": "status"}, timeout_sec=30.0)
+    except Exception:  # noqa: BLE001 - no daemon answer: the server is judged by its process
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def server_lifecycle(*, clock=None, sleep=None) -> str:
+    """The configuration server's lifecycle state on this host.
+
+    ``absent`` (no process), ``unknown`` (a process the system daemon cannot
+    account for, e.g. a direct ``ros2 launch``), else the daemon's label:
+    ``unconfigured``, ``inactive``, ``active``, ... A booted runtime whose
+    stack is stopped runs the server process unconfigured; it is the state
+    after every daemon start (auto-boot).
+    """
+
+    import time
+
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    if not _server_process_runs():
+        return "absent"
+    deadline = clock() + LIFECYCLE_SETTLE_SECONDS
+    while True:
+        status = _daemon_status()
+        if status is None or not status.get("booted"):
+            return "unknown"
+        label = str((status.get("managed_nodes") or {}).get(CONFIGURATION_SERVER) or "unknown").lower()
+        if label != "unknown" or clock() >= deadline:
+            return label
+        sleep(2.0)
+
+
+def stack_running() -> bool:
+    """Whether the configuration server holds this host's living values.
+
+    An active server holds them in memory and writes them back, so its
+    profile's living set is then written through it, never underneath it. An
+    unconfigured one (III booted, the stack stopped) or none holds nothing:
+    the files are written directly and read at the next start. A configured
+    but inactive one holds values without serving writes: refused.
+    """
+
+    state = server_lifecycle()
+    if state in ("absent", "unconfigured", "finalized"):
+        return False
+    if state in ("active", "unknown"):
+        return True
+    raise SyncError(
+        f"the configuration server is {state}: it holds the living values but does not serve "
+        "writes; nothing was written. Stop the stack (iii system stop) to write the files "
+        "directly, or start it (iii system start) to write through the server"
+    )
 
 
 def runtime_api(environment: Mapping[str, str]) -> RuntimeApiClient:
@@ -466,7 +531,7 @@ def show(plan: Mapping[str, Any], source: str, *, stream=None) -> None:
                 )
             elif plan.get("write_path") == "file":
                 lines.append(
-                    f"No configuration server runs {profile}: the living files are written "
+                    f"No configuration server is active for {profile}: the living files are written "
                     "directly; the values take effect at the next system start."
                 )
     if plan["not_in_installed_schema"]:
@@ -848,7 +913,7 @@ def apply(args: argparse.Namespace) -> CommandResult:
         Outcome.SUCCESS,
         "III_CONFIG_SYNC_APPLIED",
         f"{len(written)} {profile} parameters were set to the tracked default in the living "
-        f"files (no configuration server runs {profile}); {kept}; "
+        f"files (no configuration server is active for {profile}); {kept}; "
         f"{payload['arming_hold']['detail']}. They take effect at the next system start.",
         payload,
     )

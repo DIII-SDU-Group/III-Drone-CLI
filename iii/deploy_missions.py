@@ -31,7 +31,7 @@ import tempfile
 from types import ModuleType
 from typing import Any, Mapping, Sequence
 
-from . import host_resolution, vehicle_gate
+from . import host_resolution, runtime_boot, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 COMMAND = "iii deploy missions"
@@ -372,21 +372,27 @@ def _result(
     *,
     detail: str | None = None,
     target: str | None = None,
+    boot: runtime_boot.BootReport | None = None,
 ) -> CommandResult:
     gate = payload.get("vehicle_gate")
     if outcome is Outcome.SUCCESS and vehicle_gate.forced(gate):
         outcome = Outcome.WARNING
         summary += " The restart gate was overridden by --force."
+    if outcome is Outcome.SUCCESS:
+        summary += runtime_boot.summary(boot)
     return CommandResult(
         command=COMMAND,
         outcome=outcome,
         summary=summary,
         code=code,
         target=target,
-        findings=((Finding(code, detail),) if detail else ()) + vehicle_gate.gate_findings(gate),
+        findings=((Finding(code, detail),) if detail else ())
+        + vehicle_gate.gate_findings(gate)
+        + (runtime_boot.findings(boot) if outcome is Outcome.SUCCESS else ()),
         payload_schema=SCHEMA,
         payload=payload,
         next_actions=(
+            *runtime_boot.next_actions(boot, str(payload.get("host"))),
             NextAction(
                 ("iii", "deploy", "missions", "--host", str(payload.get("host")), "--dry-run"),
                 "Compare the checkout's missions with the Pi's installed catalog.",
@@ -473,6 +479,16 @@ def deploy(args: argparse.Namespace) -> CommandResult:
                     "The new catalog is installed, but the runtime services did not restart.",
                     payload, detail=restarted.stderr.strip(), target=target,
                 )
+            # The restarted daemon boots III by itself (auto-boot, never the stack).
+            waited = _ssh(args, runtime_boot.wait_command())
+            boot = runtime_boot.parse(waited.stdout)
+            payload["boot"] = boot.as_dict() if boot is not None else None
+            if waited.returncode:
+                return _result(
+                    Outcome.FAILED, "III_DEPLOY_MISSIONS_NOT_BOOTED",
+                    "The new catalog is installed and the runtime services restarted, but III did not boot.",
+                    payload, detail=(waited.stderr.strip().splitlines() or ["no detail"])[-1], target=target,
+                )
     except MissionDeployError as exc:
         return _result(
             Outcome.REJECTED, exc.code, "The missions were not installed; the Pi is unchanged.",
@@ -487,7 +503,7 @@ def deploy(args: argparse.Namespace) -> CommandResult:
         Outcome.SUCCESS, "III_DEPLOY_MISSIONS_INSTALLED",
         f"{len(changes)} missions were installed on the Pi and the runtime services restarted; "
         f"the previous catalog is kept at {payload['backup']}.",
-        payload, target=target,
+        payload, target=target, boot=boot,
     )
 
 
