@@ -68,7 +68,7 @@ INTERFACES_WORK = """\
 
 CORE_WORK = """\
 [86.10000] (iii_drone_core) JobStarted: {'identifier': 'iii_drone_core'}
-[88.158843] (iii_drone_core) StdoutLine: {'line': b'[ 19%] Built target matlab_mpc\\n'}
+[88.158843] (iii_drone_core) StdoutLine: {'line': b'[ 19%] Building CXX object CMakeFiles/iii_drone_lib.dir/src/utils/math.cpp.o\\n'}
 [88.277092] (iii_drone_core) StdoutLine: {'line': b'[ 20%] Building CXX object CMakeFiles/iii_drone_lib.dir/src/perception/single_line.cpp.o\\n'}
 [120.0000] (iii_drone_core) StdoutLine: {'line': b'[ 45%] Building CXX object CMakeFiles/iii_drone_lib.dir/src/perception/powerline.cpp.o\\n'}
 """
