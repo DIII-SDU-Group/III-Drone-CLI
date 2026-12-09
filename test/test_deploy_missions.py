@@ -40,9 +40,13 @@ def pi(tmp_path):
     shutil.copytree(
         _share("iii_drone_interfaces"), share / "iii_drone_interfaces", ignore_dangling_symlinks=True
     )
+    source = REPOSITORY / deploy_missions.MISSION_SOURCE / "iii_drone_mission/mission_catalog.py"
+    if not source.is_file():
+        # A git worktree of the workspace without a Mission checkout.
+        pytest.skip(f"the Mission sources are not checked out at {source.parents[1]}")
     generator = workspace / "install/lib/python3.12/site-packages/iii_drone_mission/mission_catalog.py"
     generator.parent.mkdir(parents=True)
-    shutil.copy(REPOSITORY / deploy_missions.MISSION_SOURCE / "iii_drone_mission/mission_catalog.py", generator)
+    shutil.copy(source, generator)
     return workspace
 
 
