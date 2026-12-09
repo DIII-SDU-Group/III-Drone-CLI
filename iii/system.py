@@ -455,7 +455,11 @@ def _print_service_states(services: dict) -> None:
             line += f", automatic restarts={state['restarts']}"
         print(line + ")")
         if detail:
+            # Carries the service's own status too (the pose relay: "not calibrated: ...").
             print(f"    {detail}")
+        elif state.get("detail"):
+            # The service's own status (the pose relay: "forwarding: ok").
+            print(f"    {state['detail']}")
 
 
 def _print_arming(arming: dict | None) -> None:

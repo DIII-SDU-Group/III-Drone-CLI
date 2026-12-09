@@ -14,7 +14,7 @@ from iii.runner import inventory_parser
 
 from config_pi_fakes import values_of
 from config_pi_fakes import (  # noqa: F401 - fixtures
-    ALIGNMENT,
+    PID_GAINS,
     STICK,
     environment,
     pi,
@@ -23,7 +23,7 @@ from config_pi_fakes import (  # noqa: F401 - fixtures
     workspace,
 )
 
-ROLL = "/opti_track/pose_relay/body_alignment_roll_deg"
+KP = "/control/maneuver_controller/cable_landing_line_pid_along_kp"
 
 
 def _iii(root: Path, *argv: str) -> tuple[int, dict]:
@@ -58,9 +58,9 @@ def test_sync_is_unchanged_and_names_diff_and_adopt(workspace):
 
 
 def test_status_summarizes_the_profile(pi, workspace):
-    pi.pending = {ROLL: 1.5}
+    pi.pending = {KP: 1.5}
     pi.commit("2026-12-07T10:00:00Z", "gc-browser", {STICK: 0.4}, {STICK: 0.35})
-    pi.commit("2026-12-07T10:05:00Z", "remote-cli", {ROLL: 1.5}, {ROLL: 1.25})
+    pi.commit("2026-12-07T10:05:00Z", "remote-cli", {KP: 1.5}, {KP: 1.25})
     code, result = _iii(workspace, "config", "status", "--profile", "opti_track", "--host", "iii.local")
     assert code == 0, result
     payload = result["payload"]
@@ -70,16 +70,16 @@ def test_status_summarizes_the_profile(pi, workspace):
     assert payload["active_set"] == payload["default_set"] == "tracked/default.yaml"
     assert payload["snapshots"] == ["snapshots/lab-2026-12-01.yaml"]
     # The pending roll is the value the next start uses.
-    assert sorted(payload["differing"]) == sorted([*ALIGNMENT, STICK])
-    assert payload["pending_boot_values"] == {ROLL: 1.5}
-    assert payload["last_change"]["name"] == ROLL and payload["last_change"]["operator"] == "remote-cli"
+    assert sorted(payload["differing"]) == sorted([*PID_GAINS, STICK])
+    assert payload["pending_boot_values"] == {KP: 1.5}
+    assert payload["last_change"]["name"] == KP and payload["last_change"]["operator"] == "remote-cli"
     assert result["summary"] == (
         "opti_track on iii.local: 4 values differ from the real tracked default; "
         "1 boot-only change pending a restart."
     )
     code, text = _human(workspace, "config", "status", "--profile", "opti_track", "--host", "iii.local")
     assert "Tracked default:   real (src/III-Drone-Configuration/config/parameter_sets/real/tracked/default.yaml), shared with real" in text
-    assert "Last applied change: 2026-12-07T10:05:00Z from remote-cli (revision 2): " + ROLL + " 1.25 -> 1.5" in text
+    assert "Last applied change: 2026-12-07T10:05:00Z from remote-cli (revision 2): " + KP + " 1.25 -> 1.5" in text
 
 
 def test_status_of_a_profile_the_server_does_not_run_reads_its_living_set(pi, workspace):
@@ -109,37 +109,38 @@ def test_diff_against_the_tracked_default_with_filters(pi, workspace):
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local")
     assert code == 0, result
     rows = {row["name"]: row for row in result["payload"]["differences"]}
-    assert set(rows) == {*ALIGNMENT, STICK}
-    assert rows[ROLL]["pi"] == 1.25 and rows[ROLL]["against"] == 0.0 and rows[ROLL]["boot_only"] == "runtime"
+    assert set(rows) == {*PID_GAINS, STICK}
+    assert rows[KP]["pi"] == 1.25 and rows[KP]["against"] == 0.0 and rows[KP]["boot_only"] is None
     assert rows[STICK]["last_changed"] == "2026-12-07T10:00:00Z" and rows[STICK]["boot_only"] is None
     assert result["payload"]["path"] == "src/III-Drone-Configuration/config/parameter_sets/real/tracked/default.yaml"
     assert [action["command"][:3] for action in result["next_actions"]] == [
         ["iii", "config", "adopt"], ["iii", "config", "sync"]]
 
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
-                        "--node", "opti_track/pose_relay")
-    assert {row["name"] for row in result["payload"]["differences"]} == set(ALIGNMENT)
+                        "--node", "control/maneuver_controller")
+    assert {row["name"] for row in result["payload"]["differences"]} == set(PID_GAINS)
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
-                        "--parameter", "*_yaw_deg")
-    assert [row["name"] for row in result["payload"]["differences"]] == ["/opti_track/pose_relay/body_alignment_yaw_deg"]
+                        "--parameter", "*_along_kd")
+    assert [row["name"] for row in result["payload"]["differences"]] == ["/control/maneuver_controller/cable_landing_line_pid_along_kd"]
 
     code, text = _human(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
-                        "--parameter", ROLL)
+                        "--parameter", KP)
     assert "PARAMETER" in text and "TRACKED REAL" in text
-    assert f"{ROLL}  1.25" in text and "restart" in text
+    row = next(line.split() for line in text.splitlines() if line.strip().startswith(KP))
+    assert row[:3] == [KP, "1.25", "0.0"] and row[-1] == "-"  # live: no restart
 
 
 def test_diff_against_a_snapshot_a_file_and_the_other_profile(pi, workspace, tmp_path):
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
                         "--against", "snapshot:snapshots/lab-2026-12-01.yaml")
     assert code == 0, result
-    assert {row["name"] for row in result["payload"]["differences"]} == {*ALIGNMENT, STICK}
+    assert {row["name"] for row in result["payload"]["differences"]} == {*PID_GAINS, STICK}
     assert "download snapshots/lab-2026-12-01.yaml" in pi.calls
 
     code, result = _iii(workspace, "config", "diff", "--profile", "opti_track", "--host", "iii.local",
                         "--against", "profile:real")
     assert result["payload"]["source"] == "living set"
-    assert {row["name"] for row in result["payload"]["differences"]} == {*ALIGNMENT, STICK}
+    assert {row["name"] for row in result["payload"]["differences"]} == {*PID_GAINS, STICK}
     assert "living real None" in pi.calls
 
     pulled = tmp_path / "lab.yaml"
@@ -156,25 +157,25 @@ def test_diff_against_a_snapshot_a_file_and_the_other_profile(pi, workspace, tmp
 
 
 def test_get_names_and_globs(pi, workspace):
-    code, result = _iii(workspace, "config", "get", "/opti_track/pose_relay/body_alignment_*", STICK,
+    code, result = _iii(workspace, "config", "get", "/control/maneuver_controller/cable_landing_line_pid_along_k*", STICK,
                         "--profile", "opti_track", "--host", "iii.local")
     assert code == 0, result
     values = {row["name"]: (row["value"], row["tracked"]) for row in result["payload"]["parameters"]}
-    assert values == {**{name: (value, 0.0) for name, value in ALIGNMENT.items()}, STICK: (0.4, 0.35)}
+    assert values == {**{name: (value, 0.0) for name, value in PID_GAINS.items()}, STICK: (0.4, 0.35)}
     code, result = _iii(workspace, "config", "get", "/no/such/*", "--profile", "opti_track", "--host", "iii.local")
     assert result["outcome"] == "rejected" and "matches /no/such/*" in result["findings"][0]["message"]
 
 
 def test_history_reads_the_journal(pi, workspace):
     pi.commit("2026-12-07T10:00:00Z", "gc-browser", {STICK: 0.4}, {STICK: 0.35})
-    pi.commit("2026-12-07T10:05:00Z", "remote-cli", {ROLL: 1.25}, {ROLL: 0.0})
+    pi.commit("2026-12-07T10:05:00Z", "remote-cli", {KP: 1.25}, {KP: 0.0})
     code, result = _iii(workspace, "config", "history", "--profile", "opti_track", "--host", "iii.local")
     assert code == 0, result
     assert [(item["name"], item["previous"], item["value"], item["operator"]) for item in result["payload"]["changes"]] == [
-        (STICK, 0.35, 0.4, "gc-browser"), (ROLL, 0.0, 1.25, "remote-cli")]
+        (STICK, 0.35, 0.4, "gc-browser"), (KP, 0.0, 1.25, "remote-cli")]
     code, result = _iii(workspace, "config", "history", "--profile", "opti_track", "--host", "iii.local",
-                        "--parameter", "*body_alignment*")
-    assert [item["name"] for item in result["payload"]["changes"]] == [ROLL]
+                        "--parameter", "*cable_landing_line_pid_along*")
+    assert [item["name"] for item in result["payload"]["changes"]] == [KP]
     code, text = _human(workspace, "config", "history", "--profile", "opti_track", "--host", "iii.local")
     assert "0.0 -> 1.25 (boot-only)" in text and "remote-cli" in text
     # The journal belongs to the server's profile.
@@ -245,7 +246,7 @@ def test_pull_paths_keep_the_reference(tmp_path):
 def test_read_only_commands_write_nothing_on_the_pi_or_in_the_checkout(pi, workspace):
     before = tree_digest(workspace / "src")
     living = json.dumps(pi.living, sort_keys=True)
-    for argv in (("status",), ("diff",), ("get", ROLL), ("history",), ("snapshot", "list")):
+    for argv in (("status",), ("diff",), ("get", KP), ("history",), ("snapshot", "list")):
         code, result = _iii(workspace, "config", *argv, "--profile", "opti_track", "--host", "iii.local")
         assert code == 0, (argv, result)
     assert tree_digest(workspace / "src") == before

@@ -55,6 +55,7 @@ WORKSTATION_ROUTE_METRIC = 100
 # Published by the Pi (iii-wired-mdns.service) on that link only.
 WIRED_MDNS_NAME = host_resolution.WIRED_HOST
 ROS_DOMAIN_INVALID = "III_DEVELOPER_HOST_ROS_DOMAIN_INVALID"
+RIGID_BODY_INVALID = "III_DEVELOPER_HOST_RIGID_BODY_INVALID"
 # The Runtime API identity provisioning writes (III_RUNTIME_API_ID and
 # III_RUNTIME_API_SYSTEM_ID); the GUI pins it in ~/.config/iii-ground-control.env.
 RUNTIME_ENV_TEMPLATE = "deployment/ansible/roles/runtime_control_plane/templates/runtime.env.j2"
@@ -76,6 +77,16 @@ class WifiRequest:
     regulatory_domain: str
     # The network does not broadcast its SSID; the Pi probes for it by name.
     hidden: bool = False
+
+
+def _rigid_body_id(value: str) -> int:
+    try:
+        rigid_body_id = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a Motive rigid-body ID: {value!r}") from None
+    if not 0 <= rigid_body_id <= 999999:
+        raise argparse.ArgumentTypeError(f"a Motive rigid-body ID is a non-negative integer, got {value}")
+    return rigid_body_id
 
 
 def _ros_domain_id(value: str) -> int:
@@ -645,6 +656,13 @@ def provision(args: argparse.Namespace) -> CommandResult:
             f"{OPTI_TRACK_LAB_ROS_DOMAIN}; the pose relay bridges between the two.",
             "ros_domain_id",
         )
+    rigid_body_id = getattr(args, "opti_track_rigid_body_id", None)
+    if rigid_body_id is not None and args.profile != "opti_track":
+        return _provision_input_error(
+            RIGID_BODY_INVALID,
+            "--opti-track-rigid-body-id applies to the opti_track profile only.",
+            "opti_track_rigid_body_id",
+        )
     try:
         wifi = _wifi_request(args, root, dry_run=dry_run)
     except WifiInputError as exc:
@@ -705,6 +723,9 @@ def provision(args: argparse.Namespace) -> CommandResult:
                     "ansible_ssh_extra_args": f"-o HostKeyAlias={resolved.host}",
                 }),
             ))
+    if rigid_body_id is not None:
+        # Kept on the Pi (/etc/iii/opti_track.env) for later runs.
+        command.extend(("-e", f"iii_opti_track_rigid_body_id={rigid_body_id}"))
     if getattr(args, "remove_wifi", False):
         command.extend(("-e", "iii_wifi_remove=true"))
     full = bool(getattr(args, "full", False))
@@ -1210,6 +1231,17 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         help=(
             "ROS 2 domain of the aircraft stack (default: %(default)s); the flight "
             "controller's UXRCE_DDS_DOM_ID must equal it"
+        ),
+    )
+    provision_parser.add_argument(
+        "--opti-track-rigid-body-id",
+        type=_rigid_body_id,
+        metavar="ID",
+        help=(
+            "opti_track only: the aircraft's Motive rigid-body ID, whose pose the lab gateway "
+            "publishes on /body_splitter/body_<ID>/pose. Stored on the Pi (/etc/iii/opti_track.env) "
+            "for the OptiTrack pose relay; give it once, later runs keep it. opti_track provisioning "
+            "is refused while the Pi has none"
         ),
     )
     wifi_group = provision_parser.add_argument_group(

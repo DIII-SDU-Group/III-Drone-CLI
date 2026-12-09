@@ -182,9 +182,9 @@ writes nothing to the Pi and commits nothing:
 
 ```bash
 iii config status --profile opti_track --host iii.local
-iii config diff --profile opti_track --host iii.local --node /opti_track/pose_relay
+iii config diff --profile opti_track --host iii.local --node /control/maneuver_controller
 iii config adopt --profile opti_track --host iii.local \
-  --parameter '/opti_track/pose_relay/body_alignment_*' --dry-run
+  --parameter '/control/maneuver_controller/cable_landing_line_pid_along_k*' --dry-run
 ```
 
 `iii config sync --profile P --mode defaults` writes this checkout's tracked

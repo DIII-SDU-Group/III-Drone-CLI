@@ -41,7 +41,9 @@ COLLECTING = {"state": "collecting", "session_id": "calibration-1-100", "progres
               "hint": "rotate about more axes: roll it left and right"}
 SUCCEEDED = {"state": "succeeded", "session_id": "calibration-1-100", "progress": 1.0,
              "result_roll_deg": 0.5, "result_pitch_deg": -0.3, "result_yaw_deg": 89.6,
-             "residual_deg": 1.1, "uncertainty_deg": 0.3, "persist_message": "saved"}
+             "residual_deg": 1.1, "uncertainty_deg": 0.3, "persisted": True,
+             "persist_message": "saved to /cal/calibration.yaml; the relay is forwarding with roll 0.50, "
+                                "pitch -0.30, yaw 89.60 deg from /cal/calibration.yaml"}
 
 
 def test_start_follows_the_session_and_rings_the_bell_when_it_succeeds(monkeypatch):
@@ -54,9 +56,25 @@ def test_start_follows_the_session_and_rings_the_bell_when_it_succeeds(monkeypat
     assert result.outcome == Outcome.SUCCESS
     assert result.code == "III_OPTI_TRACK_CALIBRATION_SUCCEEDED"
     assert "yaw 89.6 deg" in result.summary
+    assert "saved to /cal/calibration.yaml; the relay is forwarding" in result.summary
     output = stream.getvalue()
     assert "50%" in output and "roll it left and right" in output
     assert output.endswith("\a")
+
+
+def test_a_success_is_reported_once_it_is_saved(monkeypatch):
+    saving = {**SUCCEEDED, "persisted": None, "persist_message": "saving the calibration"}
+    client = _Client([COLLECTING, saving, saving, SUCCEEDED])
+    result = _run(monkeypatch, client)
+    assert result.code == "III_OPTI_TRACK_CALIBRATION_SUCCEEDED"
+    assert client.states == [SUCCEEDED]  # it waited through both "saving" answers
+
+    unsaved = {**SUCCEEDED, "persisted": False,
+               "persist_message": "the calibration was not saved: the pose relay reads /a, but the runtime would write /b"}
+    result = _run(monkeypatch, _Client([COLLECTING, unsaved]))
+    assert result.outcome == Outcome.FAILED
+    assert result.code == "III_OPTI_TRACK_CALIBRATION_NOT_SAVED"
+    assert "the runtime would write /b" in result.summary
 
 
 def test_a_failed_session_is_a_failure_with_the_relay_message(monkeypatch):
@@ -97,11 +115,20 @@ def test_ctrl_c_cancels_the_running_session(monkeypatch):
 
 
 def test_status_and_cancel(monkeypatch):
-    applied = {"state": "succeeded", "message": "calibration complete",
+    applied = {"state": "succeeded", "message": "calibration complete", "calibrated": True,
+               "calibration_file": "/cal/calibration.yaml", "calibration_source": "calibration",
+               "calibrated_at": "2026-12-09T12:00:00+00:00",
                "applied_roll_deg": 0.5, "applied_pitch_deg": -0.3, "applied_yaw_deg": 89.6}
     status = _run(monkeypatch, _Client([applied]), status=True)
     assert status.code == "III_OPTI_TRACK_CALIBRATION_STATUS"
-    assert "yaw 89.6 deg" in status.summary
+    assert ("The relay forwards to PX4 with roll 0.5, pitch -0.3, yaw 89.6 deg from /cal/calibration.yaml "
+            "(calibration, 2026-12-09T12:00:00+00:00).") in status.summary
+
+    uncalibrated = {"state": "idle", "message": "no calibration has run", "calibrated": False,
+                    "calibration_message": "no calibration file at /cal/calibration.yaml"}
+    status = _run(monkeypatch, _Client([uncalibrated]), status=True)
+    assert ("The relay forwards NOTHING to PX4: not calibrated: no calibration file at /cal/calibration.yaml."
+            in status.summary)
 
     client = _Client()
     cancelled = _run(monkeypatch, client, cancel=True)
@@ -131,3 +158,39 @@ def test_the_command_is_registered():
     args = build_parser().parse_args(["opti-track", "calibrate", "--status", "--host", "10.0.0.5"])
     assert args.func is opti_track.calibrate
     assert args.status and args.host == "10.0.0.5"
+
+
+def _import(monkeypatch, client, **values):
+    monkeypatch.setattr(opti_track, "_client", lambda args: client)
+    return opti_track.import_calibration(argparse.Namespace(host="iii.local", **values))
+
+
+def test_the_import_reports_what_the_runtime_did(monkeypatch):
+    done = {"accepted": True, "message": "imported roll 1.10, pitch -0.20, yaw 88.47 deg for rigid body 10",
+            "result": {"import": {"calibration_file": "/cal/calibration.yaml"}}}
+    client = _Client(responses={opti_track.IMPORT: done})
+    result = _import(monkeypatch, client)
+    assert client.commands == [opti_track.IMPORT]
+    assert result.outcome == Outcome.SUCCESS and result.code == "III_OPTI_TRACK_IMPORT_DONE"
+    assert result.command == "iii opti-track import-calibration"
+    assert "yaw 88.47 deg" in result.summary
+    assert result.payload["import"]["calibration_file"] == "/cal/calibration.yaml"
+
+    zero = {"accepted": False, "message": "rejected", "rejection": {
+        "message": "nothing imported: the legacy alignment in /x is zero, so the aircraft was never calibrated; "
+                   "calibration needed: iii opti-track calibrate", "details": {"roll_deg": 0.0}}}
+    result = _import(monkeypatch, _Client(responses={opti_track.IMPORT: zero}))
+    assert result.outcome == Outcome.REJECTED and result.code == "III_OPTI_TRACK_IMPORT_REFUSED"
+    assert "calibration needed" in result.findings[0].message
+
+    dry = _Client()
+    assert _import(monkeypatch, dry, _iii_dry_run=True).code == "III_OPTI_TRACK_IMPORT_DRY_RUN"
+    assert dry.commands == []
+
+
+def test_the_import_command_is_registered():
+    from iii.__main__ import build_parser
+
+    args = build_parser().parse_args(["opti-track", "import-calibration", "--host", "10.42.0.15"])
+    assert args.func is opti_track.import_calibration
+    assert args.host == "10.42.0.15"
