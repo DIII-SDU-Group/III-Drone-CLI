@@ -700,8 +700,8 @@ def shutdown(args):
     if result["success"]:
         autoboot = _local_autoboot(client)
         if autoboot is not None and autoboot.get("provisioned_profile"):
-            print("III stays down, also through daemon restarts, deployments and power-on, "
-                  'until "iii system boot".')
+            print("III stays down, also through daemon restarts and deployments, "
+                  'until "iii system boot" or a power cycle (an OS reboot clears the hold).')
     should_kill_session = (
         result["success"] and not args.keep_session and not args.select_nodes
     )
@@ -810,7 +810,7 @@ def autoboot(args):
     elif action == "off":
         print("III is not booted at the next daemon start; a pending retry was cancelled.")
     if state.get("operator_shutdown") and state.get("enabled"):
-        print('An operator shutdown holds III down until "iii system boot".')
+        print('An operator shutdown holds III down until "iii system boot" or a power cycle.')
     exit(0)
 
 
@@ -1155,8 +1155,10 @@ def initialize(parser):
         description=(
             "On a provisioned Pi (real, opti_track, hil) the system daemon boots III whenever it "
             "starts: power-on, a daemon restart, iii deploy dev, iii host provision. It never "
-            "starts the stack. An explicit iii system shutdown holds III down until the next "
-            "iii system boot. The switch is kept on the Pi and takes effect at the next daemon start."
+            "starts the stack. An explicit iii system shutdown holds III down through daemon "
+            "restarts, deployments and provisioning until the next iii system boot or a power "
+            "cycle: an OS reboot clears the hold. The switch is kept on the Pi and takes effect "
+            "at the next daemon start."
         ),
     )
     # A persisted switch read at the next daemon start, no operation plan.

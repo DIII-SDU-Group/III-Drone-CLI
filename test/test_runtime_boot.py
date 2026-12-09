@@ -423,6 +423,26 @@ def test_the_autoboot_command_reads_and_switches_the_daemon(monkeypatch, capsys,
     assert f"Auto-boot: {'off' if expected is False else 'on'}" in out
 
 
+def test_the_status_line_shows_a_hold_cleared_by_a_power_cycle():
+    detail = ("booted profile real at daemon start (attempt 1); shutdown hold from an earlier "
+              "power cycle cleared (shut down at 2026-12-08T10:00:00Z, iii system shutdown)")
+    line = system._autoboot_line({"enabled": True, "state": "booted", "detail": detail,
+                                  "cleared_shutdown": {"reason": "iii system shutdown"}})
+    assert line == f"Auto-boot: on - {detail}"
+
+
+def test_the_autoboot_command_says_a_power_cycle_clears_a_hold(monkeypatch, capsys):
+    client = _Client()
+    held = {"enabled": True, "state": "held", "detail": "III was shut down by the operator",
+            "provisioned_profile": "real", "operator_shutdown": {"reason": "bench work"}}
+    client._request = lambda payload, timeout_sec=None: {"autoboot": held}
+    monkeypatch.setattr(system, "_local_client", lambda: client)
+    monkeypatch.setattr(system, "_configuration", lambda: "dev")
+    with pytest.raises(SystemExit):
+        system.autoboot(SimpleNamespace(autoboot_action="status"))
+    assert 'holds III down until "iii system boot" or a power cycle' in capsys.readouterr().out
+
+
 def test_the_autoboot_command_is_parsed():
     from iii.__main__ import build_parser
 

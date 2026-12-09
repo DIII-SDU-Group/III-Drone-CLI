@@ -7,8 +7,8 @@ They wait over SSH until the daemon's auto-boot has settled and report the
 outcome:
 
 - ``booted``: III runs, the stack is stopped (``iii system start`` next);
-- ``held``: the operator shut III down earlier, so it stays down until
-  ``iii system boot``; ``off``: ``iii system autoboot off``; neither is a failure;
+- ``held``: the operator shut III down earlier in this OS boot, so it stays
+  down until ``iii system boot`` (a power cycle clears the hold); ``off``: ``iii system autoboot off``; neither is a failure;
 - ``failed`` (every attempt failed), a wait that never settled, or no daemon
   answering: the command fails with the reason.
 
@@ -162,7 +162,7 @@ def summary(report: BootReport | None) -> str:
     if report.booted:
         return " III is booted with the stack stopped."
     if report.state == "held":
-        return " III stays shut down (operator shutdown); boot it with iii system boot."
+        return " III stays shut down (operator shutdown in this OS boot); boot it with iii system boot."
     if report.state == "off":
         return " Auto-boot is off on the Pi; III is not booted."
     if report.state == "not_deployed":
