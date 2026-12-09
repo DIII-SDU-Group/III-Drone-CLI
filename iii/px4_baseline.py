@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .px4_mavlink import MavlinkError, Px4Link, open_transport
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
@@ -56,6 +56,10 @@ def _baseline_directory() -> Path:
     )
 
 
+def _host_arguments(args: argparse.Namespace) -> tuple[str, ...]:
+    return ("--host", args.host) if args.host else ()
+
+
 def _api(args: argparse.Namespace, *, timeout: float) -> RuntimeApiClient:
     port = os.environ.get("III_RUNTIME_API_PORT", "8765")
     return RuntimeApiClient(base_url=f"http://{host_resolution.connect_address(args.host)}:{port}", timeout_seconds=timeout)
@@ -64,6 +68,8 @@ def _api(args: argparse.Namespace, *, timeout: float) -> RuntimeApiClient:
 def _pi_state(args: argparse.Namespace) -> tuple[dict[str, Any] | None, str | None]:
     """The Pi's view of the baseline, or why the Pi cannot be used."""
 
+    if not args.host:
+        return None, "no host is set (no --host and no stored host, 'iii host set')"
     try:
         state = _api(args, timeout=20.0).px4_parameter_baseline()
     except RuntimeApiError as exc:
@@ -212,7 +218,7 @@ def _result(
         payload=payload,
         next_actions=(
             NextAction(
-                ("iii", "px4", "inspect", "--host", args.host, "--profile", args.profile),
+                ("iii", "px4", "inspect", *_host_arguments(args)),
                 "Inspect the Pi-side PX4 link.",
             ),
         ),
@@ -248,7 +254,7 @@ def _written_not_rebooted(
     payload["changed"] = changed
     reason = str(result.get("reboot_refused") or "the flight controller was not rebooted")
     codes = {str(item.get("code")) for item in result.get("reboot_refusals") or [] if isinstance(item, dict)}
-    reboot = ("iii", "px4", "reboot", "--host", args.host)
+    reboot = ("iii", "px4", "reboot", *_host_arguments(args))
     if "III_RUNNING" in codes:
         reboot += ("--restart-iii",)
     return CommandResult(
@@ -269,7 +275,7 @@ def _written_not_rebooted(
             NextAction(reboot, "Reboot the flight controller so every written parameter takes effect.",
                        mutating=True),
             NextAction(
-                ("iii", "px4", "inspect", "--host", args.host, "--profile", args.profile),
+                ("iii", "px4", "inspect", *_host_arguments(args)),
                 "Inspect the Pi-side PX4 link.",
             ),
         ),
@@ -404,7 +410,14 @@ def initialize(subparsers: Any) -> None:
         ),
     )
     parser.add_argument("--profile", choices=PROFILES, required=True)
-    parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(
+        parser,
+        help=(
+            "the Pi's hostname or IPv4 address for this command only (default: this "
+            "computer's stored host, 'iii host set'; with none, only the USB path is used)"
+        ),
+        required=False,
+    )
     parser.add_argument(
         "--usb-device",
         metavar="PATH",

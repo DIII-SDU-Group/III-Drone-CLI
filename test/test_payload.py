@@ -447,21 +447,28 @@ def _native_install(tmp_path, **environment):
         },
     }
     (root / "install.json").write_text(json.dumps(manifest), encoding="utf-8")
-    return {"III_GC_INSTALL_ROOT": str(root), "III_GC_INSTALL_PROFILE": "deploy", **environment}
+    from iii import stored_host
+
+    env = {"III_GC_INSTALL_ROOT": str(root), "III_GC_INSTALL_PROFILE": "deploy",
+           "XDG_CONFIG_HOME": str(tmp_path / "config"), **environment}
+    stored_host.write("pi.example", set_by="test", environment=env)
+    return env
 
 
-def _route(monkeypatch, calls, code=0, stdout=""):
+def _route(monkeypatch, calls, code=0, stdout="", profile="real"):
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return subprocess.CompletedProcess(command, 0, json.dumps({"sha256": EXPECTED_HASH}), "")
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps({"sha256": EXPECTED_HASH, "profile": profile}), ""
+            )
         return subprocess.CompletedProcess(command, code, stdout, "")
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
 
 
 def test_bench_override_is_routed_to_the_pi_with_a_terminal_and_the_operator(monkeypatch, tmp_path):
-    environment = _native_install(tmp_path, III_RUNTIME_TARGET="real", III_SSH_HOST="pi.example", USER="ffn")
+    environment = _native_install(tmp_path, USER="ffn")
     calls = []
     _route(monkeypatch, calls, code=0)
 
@@ -479,7 +486,7 @@ def test_bench_override_is_routed_to_the_pi_with_a_terminal_and_the_operator(mon
 
 
 def test_routed_bench_override_without_a_terminal_never_reaches_the_pi(monkeypatch, tmp_path):
-    environment = _native_install(tmp_path, III_RUNTIME_TARGET="real", III_SSH_HOST="pi.example")
+    environment = _native_install(tmp_path)
     calls = []
     _route(monkeypatch, calls)
 
@@ -490,9 +497,9 @@ def test_routed_bench_override_without_a_terminal_never_reaches_the_pi(monkeypat
 
 
 def test_close_is_routed_captured_without_confirmation_flags(monkeypatch, tmp_path):
-    environment = _native_install(tmp_path, III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example")
+    environment = _native_install(tmp_path)
     calls = []
-    _route(monkeypatch, calls, stdout="The gripper is commanded CLOSE.\n")
+    _route(monkeypatch, calls, stdout="The gripper is commanded CLOSE.\n", profile="opti_track")
 
     code = main(["payload", "gripper", "close"], stdin=Pipe(), stdout=io.StringIO(), environment=environment)
 

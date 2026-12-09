@@ -29,7 +29,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .flight_data import Progress
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
@@ -378,7 +378,7 @@ def initialize(subparsers: Any) -> None:
             "would go ahead."
         ),
     )
-    parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(parser)
     parser.add_argument(
         "--force", action="store_true",
         help="proceed when PX4's armed/landed state cannot be read; never overrides an armed or flying aircraft",

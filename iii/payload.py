@@ -119,7 +119,7 @@ class RosPayloadClient:
         except ImportError as exc:  # a ground computer without ROS
             raise PayloadUnavailable(
                 f"ROS 2 is not available here ({exc}); run on the runtime host, or from a ground "
-                "computer with --runtime-target real|opti_track|hil|sim"
+                "computer through the installed iii (its stored host, 'iii host set', or --host)"
             ) from exc
         self._rclpy = rclpy
         self._owns_context = not rclpy.ok()
@@ -923,7 +923,7 @@ def initialize(parser: argparse.ArgumentParser) -> None:
             "Command the magnetic charger gripper through the charger/gripper node on the runtime host. "
             "Close arms it (it latches when a conducting cable enters); Open goes through the node's gate, "
             "which refuses it unless the aircraft flies with upward thrust (or the board already reports "
-            "OPEN). From a ground computer, select the runtime with --runtime-target."
+            "OPEN). From a ground computer the command runs on the stored host ('iii host set') or the one --host names, with the profile provisioned on it."
         ),
     )
     actions = gripper.add_subparsers(dest="gripper_command")

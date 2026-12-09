@@ -143,24 +143,25 @@ def environment(args: argparse.Namespace) -> dict[str, str]:
     return dict(os.environ if value is None else value)
 
 
-def runtime_target(args: argparse.Namespace) -> str:
-    env = environment(args)
-    return str(getattr(args, "runtime_target", None) or env.get("III_RUNTIME_TARGET") or "")
-
-
 def remote(args: argparse.Namespace) -> bool:
     """The flights are on another host: a ground computer serving a Pi.
 
-    From a ground computer (the native GC install) the runtime host is the Pi,
-    except for SIM, whose devcontainer writes into this checkout.
+    From a ground computer (the native GC install) the runtime host is the
+    selected one (--host, else the stored host, iii host set); with none, the
+    SIM devcontainer writes into this checkout.
     """
-    return bool(environment(args).get("III_GC_INSTALL_ROOT")) and runtime_target(args) != "sim"
+    return bool(environment(args).get("III_GC_INSTALL_ROOT")) and bool(getattr(args, "runtime_host", None))
 
 
 def host(args: argparse.Namespace) -> str:
-    env = environment(args)
-    return (getattr(args, "runtime_host", None) or env.get("III_SSH_HOST")
-            or env.get("III_RUNTIME_HOST") or "iii.local")
+    """The selected runtime host (--host, else the stored host)."""
+    return str(getattr(args, "runtime_host", None) or "")
+
+
+def host_arguments(args: argparse.Namespace) -> tuple[str, ...]:
+    """``--host`` for a suggested command when a host is selected."""
+    selected = host(args)
+    return ("--host", selected) if selected else ()
 
 
 def ssh_options(args: argparse.Namespace) -> list[str]:

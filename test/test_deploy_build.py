@@ -222,7 +222,7 @@ def test_deploy_build_reports_packages_duration_and_the_sync_next(monkeypatch, t
     assert "rebuilt: iii_drone_core, iii_drone_interfaces" in output
     assert "Micro XRCE-DDS agent: up to date" in output
     assert f"Install tree: {(tmp_path / 'cross-output').resolve() / 'install'}" in output
-    assert "\nNext:\n  iii deploy dev --host iii.local --build (changes the system)\n" in output
+    assert "\nNext:\n  iii deploy dev --build (changes the system)\n" in output
     assert output.rstrip().splitlines()[-1] == "Result: OK — iii deploy build"
     # The timing record that later estimates (also those of deploy dev --build) use.
     assert (tmp_path / "receipts" / "cross-build-timings.json").is_file()
@@ -248,7 +248,7 @@ def test_deploy_build_json_payload_carries_the_totals(monkeypatch, tmp_path, no_
         "iii_drone_core",
         "iii_drone_interfaces",
     ]
-    assert result["next_actions"][0]["command"] == ["iii", "deploy", "dev", "--host", "iii.local", "--build"]
+    assert result["next_actions"][0]["command"] == ["iii", "deploy", "dev", "--build"]
 
 
 def test_deploy_build_failure_names_the_failed_packages_and_the_log(monkeypatch, tmp_path, no_pi):

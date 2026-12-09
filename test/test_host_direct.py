@@ -60,6 +60,10 @@ def _provision(argv, monkeypatch, *, which="/usr/bin/ansible-playbook", run=None
     if run is not None:
         monkeypatch.setattr("iii.host.subprocess.run", run)
         _ansible_through_run(monkeypatch)
+    from iii import stored_host
+
+    # This computer already stores the host, so provisioning leaves it alone.
+    stored_host.write("pi.local", set_by="test")
     output = StringIO()
     status = main(["host", "provision", "--host", "pi.local", *argv, "--json"], stdout=output)
     return status, json.loads(output.getvalue()), output.getvalue()
@@ -481,7 +485,8 @@ def test_hil_px4_inspection_requires_hil_ports_and_reports_them(monkeypatch):
     class Completed:
         returncode = 0
         stderr = ""
-        stdout = """eth0 UP 10.41.10.1/24
+        stdout = """III_PX4_PROVISIONED_PROFILE=hil
+eth0 UP 10.41.10.1/24
 10.41.10.2 dev eth0 src 10.41.10.1
 1 packets transmitted, 1 received, 0% packet loss
 UNCONN 0 0 0.0.0.0:8889 0.0.0.0:*
@@ -498,7 +503,7 @@ III_HIL_DDS_SETPOINT_OBSERVED
 
     monkeypatch.setattr(px4.subprocess, "run", fake_run)
 
-    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii", profile="hil"))
+    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii"))
 
     assert result.outcome is Outcome.SUCCESS
     assert result.code == "III_PX4_LINK_INSPECTED"
@@ -511,11 +516,11 @@ def test_hil_px4_inspection_reports_missing_hil_listener(monkeypatch):
     class Completed:
         returncode = 0
         stderr = ""
-        stdout = "eth0 UP 10.41.10.1/24\\n10.41.10.2 dev eth0 src 10.41.10.1\\n"
+        stdout = "III_PX4_PROVISIONED_PROFILE=hil\neth0 UP 10.41.10.1/24\\n10.41.10.2 dev eth0 src 10.41.10.1\\n"
 
     monkeypatch.setattr(px4.subprocess, "run", lambda *_args, **_kwargs: Completed())
 
-    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii", profile="hil"))
+    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii"))
 
     assert result.outcome is Outcome.WARNING
     assert result.code == "III_PX4_LINK_INCOMPLETE"
@@ -532,7 +537,8 @@ def test_hil_px4_inspection_requires_the_dds_setpoint_message(monkeypatch):
     class Completed:
         returncode = 0
         stderr = ""
-        stdout = """eth0 UP 10.41.10.1/24
+        stdout = """III_PX4_PROVISIONED_PROFILE=hil
+eth0 UP 10.41.10.1/24
 10.41.10.2 dev eth0 src 10.41.10.1
 1 packets transmitted, 1 received, 0% packet loss
 UNCONN 0 0 0.0.0.0:8889 0.0.0.0:*
@@ -543,7 +549,7 @@ III_HIL_DDS_SETPOINT_MISSING
 
     monkeypatch.setattr(px4.subprocess, "run", lambda *_args, **_kwargs: Completed())
 
-    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii", profile="hil"))
+    result = px4.inspect(SimpleNamespace(host="10.42.0.15", user="iii"))
 
     assert result.outcome is Outcome.WARNING
     assert {finding.code for finding in result.findings} == {
@@ -563,7 +569,7 @@ III_PX4_DDS_DOMAIN=42
 """
 
 
-def _inspect(monkeypatch, stdout, *, profile=None):
+def _inspect(monkeypatch, stdout):
     observed = {}
 
     class Completed:
@@ -577,7 +583,7 @@ def _inspect(monkeypatch, stdout, *, profile=None):
         return Completed()
 
     monkeypatch.setattr(px4.subprocess, "run", fake_run)
-    result = px4.inspect(SimpleNamespace(host="iii.local", user="iii", profile=profile))
+    result = px4.inspect(SimpleNamespace(host="iii.local", user="iii"))
     return result, observed["command"]
 
 
@@ -598,9 +604,7 @@ def test_px4_inspection_defaults_to_the_provisioned_opti_track_transport(monkeyp
 
 
 def test_opti_track_px4_inspection_requires_a_dds_status_sample(monkeypatch):
-    result, _command = _inspect(
-        monkeypatch, OPTI_TRACK_LINK + "III_PX4_DDS_STATUS_MISSING\n", profile="opti_track"
-    )
+    result, _command = _inspect(monkeypatch, OPTI_TRACK_LINK + "III_PX4_DDS_STATUS_MISSING\n")
     assert result.outcome is Outcome.WARNING
     assert result.code == "III_PX4_LINK_INCOMPLETE"
     assert {finding.code for finding in result.findings} == {"III_PX4_DDS_STATUS_MISSING"}
@@ -610,15 +614,10 @@ def test_opti_track_px4_inspection_requires_a_dds_status_sample(monkeypatch):
     assert "opti_track" in result.summary
 
 
-def test_px4_inspection_reports_a_profile_mismatch(monkeypatch):
-    stdout = OPTI_TRACK_LINK.replace(":8888 ", ":8889 ").replace(":14540 ", ":14542 ")
-    stdout = stdout.replace("10.41.10.1.8888:", "10.41.10.1.8889:")
-    result, _command = _inspect(
-        monkeypatch, stdout + "III_HIL_DDS_SETPOINT_OBSERVED\n", profile="hil"
-    )
-    assert result.outcome is Outcome.WARNING
-    assert {finding.code for finding in result.findings} == {"III_PX4_PROFILE_MISMATCH"}
-    assert result.payload["expected_ports"] == {"dds": 8889, "mavlink": 14542}
+def test_px4_inspection_takes_no_profile_option():
+    # The profile is the one provisioned on the Pi; it is never chosen here.
+    output = StringIO()
+    assert main(["px4", "inspect", "--host", "iii.local", "--profile", "hil", "--json"], stdout=output) == 64
 
 
 def test_px4_inspection_without_a_provisioned_profile_asks_for_one(monkeypatch):
@@ -628,6 +627,7 @@ def test_px4_inspection_without_a_provisioned_profile_asks_for_one(monkeypatch):
     )
     assert result.outcome is Outcome.WARNING
     assert {finding.code for finding in result.findings} == {"III_PX4_PROFILE_UNKNOWN"}
+    assert "iii host provision --host iii.local" in result.findings[0].message
     assert result.payload["expected_ports"] is None
 
 
@@ -817,7 +817,8 @@ def test_a_failed_run_does_not_announce_a_wifi_switch(monkeypatch, tmp_path):
 
     status, result, _ = _provision(["--profile", "opti_track"], monkeypatch, run=run)
     assert status != 0
-    assert [f["code"] for f in result["findings"]] == ["III_DEVELOPER_HOST_FAILED"]
+    assert [f["code"] for f in result["findings"]] == ["III_DEVELOPER_HOST_FAILED", "III_HOST_SOURCE"]
+    assert result["findings"][1]["message"] == "Host pi.local came from --host."
 
 
 def test_ansible_runs_never_reuse_another_runs_ssh_control_master(monkeypatch, tmp_path):
@@ -904,3 +905,85 @@ def test_forced_provisioning_over_wifi_warns_and_reports_the_link(monkeypatch, t
     assert "wlan0 (Wi-Fi)" in codes[vehicle_gate.GATE_FORCED]["message"]
     assert result["payload"]["vehicle_gate"]["link"]["interface"] == "wlan0"
     assert result["payload"]["vehicle_gate"]["forced"] is True
+
+
+def test_provisioning_stores_the_provisioned_host(monkeypatch, tmp_path):
+    from iii import stored_host
+
+    _provision_workspace(monkeypatch, tmp_path)
+    monkeypatch.setattr("iii.host.shutil.which", lambda _: "/usr/bin/ansible-playbook")
+    monkeypatch.setattr("iii.host.subprocess.run", _ansible_output_run("PLAY RECAP\nok\n"))
+    _ansible_through_run(monkeypatch)
+    stored_host.write("old.local", set_by="test")
+    output = StringIO()
+    assert main(["host", "provision", "--host", "10.42.0.15", "--profile", "real", "--json"],
+                stdout=output) == 0
+    result = json.loads(output.getvalue())
+    notes = [f["message"] for f in result["findings"] if f["code"] == "III_STORED_HOST_UPDATED"]
+    assert notes == ["Stored 10.42.0.15 as this computer's host (was old.local); "
+                     "commands without --host now act on it."]
+    stored = stored_host.read()
+    assert (stored.host, stored.set_by) == ("10.42.0.15", "iii host provision")
+
+
+def test_a_failed_or_previewed_provision_leaves_the_stored_host(monkeypatch, tmp_path):
+    from iii import stored_host
+
+    _provision_workspace(monkeypatch, tmp_path)
+    monkeypatch.setattr("iii.host.shutil.which", lambda _: None)
+    output = StringIO()
+    assert main(["host", "provision", "--host", "10.42.0.15", "--profile", "real", "--dry-run", "--json"],
+                stdout=output) == 0
+    assert stored_host.read() is None
+    assert "Would store 10.42.0.15" in output.getvalue()
+
+
+def test_host_commands_take_the_stored_host_and_refuse_without_one(monkeypatch):
+    from iii import stored_host
+
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return _Completed()
+
+    monkeypatch.setattr("iii.host.subprocess.run", run)
+    output = StringIO()
+    assert main(["host", "inspect", "--json"], stdout=output) == 20
+    result = json.loads(output.getvalue())
+    assert result["code"] == "III_HOST_NOT_SET" and commands == []
+    assert "iii host set <host>" in result["findings"][0]["message"]
+
+    stored_host.write("10.42.0.15", set_by="test")
+    output = StringIO()
+    assert main(["host", "inspect", "--json"], stdout=output) == 0
+    assert "iii@10.42.0.15" in commands[-1]
+    # --host overrides the stored host, after the command or before it.
+    for argv in (["host", "inspect", "--host", "other.example"], ["--host", "other.example", "host", "inspect"]):
+        assert main([*argv, "--json"], stdout=StringIO()) == 0
+        assert "iii@other.example" in commands[-1]
+    assert stored_host.read().host == "10.42.0.15"
+
+
+def test_host_set_show_and_clear(monkeypatch):
+    from iii import stored_host
+
+    output = StringIO()
+    assert main(["host", "show", "--json"], stdout=output) == 0
+    assert json.loads(output.getvalue())["payload"]["host"] is None
+    output = StringIO()
+    assert main(["host", "set", "10.42.0.15", "--json"], stdout=output) == 0
+    result = json.loads(output.getvalue())
+    assert result["payload"]["host"] == "10.42.0.15" and result["payload"]["previous"] is None
+    assert stored_host.read().set_by == "iii host set"
+    output = StringIO()
+    assert main(["host", "show"], stdout=output) == 0
+    assert "This computer's host is 10.42.0.15." in output.getvalue()
+    assert main(["host", "set", "bad host", "--json"], stdout=StringIO()) == 64
+    assert stored_host.read().host == "10.42.0.15"
+    output = StringIO()
+    assert main(["host", "clear", "--json"], stdout=output) == 0
+    assert json.loads(output.getvalue())["payload"]["previous"] == "10.42.0.15"
+    assert stored_host.read() is None
+    # A host command takes no --host of its own.
+    assert main(["--host", "x.local", "host", "show", "--json"], stdout=StringIO()) == 64

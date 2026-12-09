@@ -14,7 +14,7 @@ import os
 import time
 from typing import Any, Callable
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 
@@ -188,7 +188,7 @@ def initialize(parser: argparse.ArgumentParser) -> None:
             "last session, --cancel stops a running one."
         ),
     )
-    calibrate_parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(calibrate_parser)
     choice = calibrate_parser.add_mutually_exclusive_group()
     choice.add_argument("--status", action="store_true", help="show the calibration status and exit")
     choice.add_argument("--cancel", action="store_true", help="cancel the running calibration")

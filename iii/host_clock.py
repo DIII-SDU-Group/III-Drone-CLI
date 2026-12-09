@@ -1,6 +1,6 @@
 """Settle an aircraft's onboard clock from the ground computer.
 
-``iii host clock sync --profile real|opti_track --host <pi>`` runs on the ground
+``iii host clock sync [--host <pi>]`` runs on the ground
 computer. The aircraft runtime API refuses arming and mission activation until
 the Pi's chrony is synchronized with a residual offset of at most 0.1 s (it
 reports this on ``GET /clock/status``); ground control runs this command when
@@ -25,7 +25,7 @@ import subprocess
 import time
 from typing import Any, Mapping
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 from .runtime_routing import RouteTimeouts
@@ -254,7 +254,7 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         "schema": SCHEMA,
         "host": args.host,
         "user": args.user,
-        "profile": args.profile,
+        "profile": "the profile provisioned on the Pi, from its runtime API identity (real or opti_track)",
         "max_offset_seconds": MAX_OFFSET_SECONDS,
         "deadline_seconds": DEADLINE_SECONDS,
         "gate": "runtime API /cli/vehicle/status must show the aircraft disarmed and landed",
@@ -271,7 +271,8 @@ class _Sync:
     def __init__(self, args: argparse.Namespace):
         self.host: str = args.host
         self.user: str = args.user
-        self.profile: str = args.profile
+        # The profile provisioned on the Pi, read from its runtime API identity.
+        self.profile: str | None = None
         self.target = f"{self.user}@{self.host}"
         self.resolved = host_resolution.ResolvedHost(self.host)
         self.started = _monotonic()
@@ -314,7 +315,6 @@ class _Sync:
         retry = NextAction(
             (
                 "iii", "host", "clock", "sync",
-                "--profile", self.profile,
                 "--host", self.host,
                 "--confirm",
             ),
@@ -417,13 +417,17 @@ class _Sync:
             identity = identity["identity"]
         runtime_profile = identity.get("profile") if isinstance(identity, Mapping) else None
         self.payload["runtime_profile"] = runtime_profile
-        if runtime_profile != self.profile:
+        if runtime_profile not in AIRCRAFT_PROFILES:
             return self.result(
                 Outcome.REJECTED,
-                "III_CLOCK_SYNC_PROFILE_MISMATCH",
-                "The aircraft runs a different runtime profile; its clock is unchanged.",
-                f"the runtime API at {self.host} reports profile {runtime_profile!r}, not {self.profile!r}",
+                "III_CLOCK_SYNC_NOT_AN_AIRCRAFT_PROFILE",
+                "The host does not run an aircraft profile; its clock is unchanged.",
+                f"the runtime API at {self.host} reports the provisioned profile "
+                f"{runtime_profile!r}; the clock is settled only on "
+                f"{' and '.join(AIRCRAFT_PROFILES)} aircraft",
             )
+        self.profile = str(runtime_profile)
+        self.payload["profile"] = self.profile
         refusal = vehicle_refusal(vehicle)
         self.payload["vehicle_refusal"] = refusal
         if refusal is not None:
@@ -545,7 +549,6 @@ def initialize(parser: argparse.ArgumentParser) -> None:
             f"{MAX_OFFSET_SECONDS:g} s, within {DEADLINE_SECONDS:g} s."
         ),
     )
-    sync_parser.add_argument("--profile", choices=AIRCRAFT_PROFILES, required=True)
-    sync_parser.add_argument("--host", default="iii.local")
+    stored_host.add_host_option(sync_parser)
     sync_parser.add_argument("--user", default="iii")
     sync_parser.set_defaults(func=sync, _iii_mutating=True, _iii_plan_provider=plan)

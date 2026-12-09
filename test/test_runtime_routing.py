@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from iii.__main__ import main
-from iii import runtime_routing
+from iii import runtime_routing, stored_host
 
 
 EXPECTED_HASH = "a" * 64
@@ -30,7 +30,8 @@ class _TTYInput:
         return True
 
 
-def _native_install(tmp_path: Path, profile="dev", **environment):
+def _native_install(tmp_path: Path, profile="dev", host=None, **environment):
+    """A native GC install; ``host`` is stored on this computer (iii host set)."""
     root = tmp_path / "gc"
     root.mkdir()
     manifest = {
@@ -46,9 +47,17 @@ def _native_install(tmp_path: Path, profile="dev", **environment):
     env = {
         "III_GC_INSTALL_ROOT": str(root),
         "III_GC_INSTALL_PROFILE": profile,
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
         **environment,
     }
+    if host is not None:
+        stored_host.write(host, set_by="test", environment=env)
     return root, env
+
+
+def _identity(profile="hil", sha256=EXPECTED_HASH):
+    """The runtime host's identity answer: its CLI hash and provisioned profile."""
+    return json.dumps({"sha256": sha256, "profile": profile})
 
 
 def _completed(command, *, code=0, stdout="", stderr=""):
@@ -71,17 +80,11 @@ def _fake_docker_run(
     return run
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["system", "status", "--runtime-target", "sim", "--json"],
-        ["--runtime-target", "sim", "system", "status", "--json"],
-    ],
-)
-def test_native_sim_routes_by_checkout_label_and_preserves_json_result(
-    monkeypatch, tmp_path, argv
+def test_without_a_host_the_native_cli_routes_to_the_checkout_devcontainer(
+    monkeypatch, tmp_path
 ):
-    _root, environment = _native_install(tmp_path, III_RUNTIME_TARGET="sim")
+    argv = ["system", "status", "--json"]
+    _root, environment = _native_install(tmp_path)
     calls = []
     monkeypatch.setattr(runtime_routing.subprocess, "run", _fake_docker_run(calls))
     stdout = _Output()
@@ -112,17 +115,16 @@ def test_native_sim_routes_by_checkout_label_and_preserves_json_result(
         "-u",
         "III_GC_INSTALL_PROFILE",
     ]
-    assert action[12:15] == ["-u", "III_RUNTIME_TARGET", "bash"]
-    assert action[15] == "-lc"
-    assert "source /home/iii/ws/setup/setup_dev.bash" in action[16]
-    assert "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE" in action[16]
-    assert action[16].endswith(
+    assert action[12:14] == ["bash", "-lc"]
+    assert "source /home/iii/ws/setup/setup_dev.bash" in action[14]
+    assert "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE" in action[14]
+    assert action[14].endswith(
         "exec /home/iii/ws/tools/III-Drone-CLI/bin/iii system status --json"
     )
 
 
-def test_missing_target_fails_closed_before_docker_lookup(monkeypatch, tmp_path):
-    _root, environment = _native_install(tmp_path)
+def test_a_deploy_install_without_a_host_refuses_before_any_lookup(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, "deploy")
     calls = []
     monkeypatch.setattr(
         runtime_routing.subprocess,
@@ -134,12 +136,17 @@ def test_missing_target_fails_closed_before_docker_lookup(monkeypatch, tmp_path)
         main(["system", "status", "--json"], stdout=stdout, environment=environment)
         == 20
     )
-    assert json.loads(stdout.value)["code"] == "III_RUNTIME_TARGET_REQUIRED"
+    result = json.loads(stdout.value)
+    assert result["code"] == "III_HOST_NOT_SET"
+    message = result["findings"][0]["message"]
+    assert "no host is set (no --host and no stored host)" in message
+    assert "iii host set <host>" in message
+    assert ["iii", "host", "show"] in [action["command"] for action in result["next_actions"]]
     assert calls == []
 
 
 def test_dry_run_exposes_target_profile_and_checkout_route(monkeypatch, tmp_path):
-    _root, environment = _native_install(tmp_path, III_RUNTIME_TARGET="sim")
+    _root, environment = _native_install(tmp_path)
     calls = []
     monkeypatch.setattr(runtime_routing.subprocess, "run", _fake_docker_run(calls))
     stdout = _Output()
@@ -156,7 +163,10 @@ def test_dry_run_exposes_target_profile_and_checkout_route(monkeypatch, tmp_path
         "target": "devcontainer:dev-123",
         "profile": "sim",
     }
-    assert result["payload"]["plan"]["preflight"]["runtime_target"] == "sim"
+    preflight = result["payload"]["plan"]["preflight"]
+    assert preflight["runtime_profile"] == "sim"
+    assert preflight["profile_source"] == "devcontainer"
+    assert preflight["host_source"] == "none"
     assert (
         result["payload"]["plan"]["preflight"]["observed_cli_sha256"] == EXPECTED_HASH
     )
@@ -164,25 +174,81 @@ def test_dry_run_exposes_target_profile_and_checkout_route(monkeypatch, tmp_path
     assert len(calls) == 2
 
 
-def test_target_outside_installed_profile_fails_closed(monkeypatch, tmp_path):
-    _root, environment = _native_install(tmp_path, "deploy", III_RUNTIME_TARGET="hil")
+def test_a_provisioned_profile_outside_the_install_profile_fails_closed(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, "deploy", host="pi.example")
     calls = []
-    monkeypatch.setattr(
-        runtime_routing.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs)),
-    )
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return _completed(command, stdout=_identity("hil"))
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
     stdout = _Output()
     assert (
         main(["mission", "status", "--json"], stdout=stdout, environment=environment)
         == 20
     )
-    assert json.loads(stdout.value)["code"] == "III_RUNTIME_TARGET_PROFILE_MISMATCH"
-    assert calls == []
+    result = json.loads(stdout.value)
+    assert result["code"] == "III_RUNTIME_PROFILE_NOT_ALLOWED"
+    message = result["findings"][0]["message"]
+    assert "pi.example (stored host, " in message and "provisioned as hil" in message
+    # Only the identity check ran; nothing was executed on the host.
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("answer", [{"sha256": EXPECTED_HASH}, {"sha256": EXPECTED_HASH, "profile": None}])
+def test_an_unprovisioned_host_is_refused_with_the_provisioning_command(monkeypatch, tmp_path, answer):
+    _root, environment = _native_install(tmp_path, host="pi.example")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return _completed(command, stdout=json.dumps(answer))
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    stdout = _Output()
+    assert main(["system", "status", "--json"], stdout=stdout, environment=environment) == 20
+    result = json.loads(stdout.value)
+    assert result["code"] == "III_HOST_NOT_PROVISIONED"
+    assert "iii host provision --host pi.example" in result["findings"][0]["message"]
+    assert len(calls) == 1
+
+
+def test_the_identity_check_reads_the_provisioned_profile(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, host="pi.example")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            return _completed(command, stdout=_identity("hil"))
+        return _completed(command, stdout='{"code":"III_RUNTIME_STATUS"}')
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    assert main(["system", "status", "--json"], stdout=_Output(), environment=environment) == 0
+    identity = shlex.split(calls[0][-1])
+    assert identity[:2] == ["python3", "-c"]
+    assert identity[-1] == "/etc/iii/runtime.env"
+    # The identity script itself reads III_SYSTEM_PROFILE from that file.
+    monkeypatch.undo()
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text("ROS_DOMAIN_ID=42\nIII_SYSTEM_PROFILE=opti_track\n", encoding="utf-8")
+    checkout = tmp_path / "cli"
+    checkout.mkdir()
+    answer = subprocess.run(
+        [sys.executable, "-c", identity[2], str(checkout), str(runtime_env)],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(answer.stdout)["profile"] == "opti_track"
+    missing = subprocess.run(
+        [sys.executable, "-c", identity[2], str(checkout), str(tmp_path / "missing.env")],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(missing.stdout)["profile"] is None
 
 
 def test_missing_checkout_devcontainer_has_no_local_fallback(monkeypatch, tmp_path):
-    _root, environment = _native_install(tmp_path, III_RUNTIME_TARGET="sim")
+    _root, environment = _native_install(tmp_path)
     calls = []
     monkeypatch.setattr(
         runtime_routing.subprocess,
@@ -200,13 +266,13 @@ def test_missing_checkout_devcontainer_has_no_local_fallback(monkeypatch, tmp_pa
 
 def test_ssh_checkout_mismatch_prevents_command_execution(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        return _completed(command, stdout=json.dumps({"sha256": "c" * 64}))
+        return _completed(command, stdout=_identity(sha256="c" * 64))
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
     stdout = _Output()
@@ -218,13 +284,13 @@ def test_ssh_checkout_mismatch_prevents_command_execution(monkeypatch, tmp_path)
     assert len(calls) == 1 and calls[0][0][0] == "ssh"
 
 
-def test_ssh_route_defaults_to_iii_local(monkeypatch, tmp_path):
-    _root, environment = _native_install(tmp_path, III_RUNTIME_TARGET="hil")
+def test_the_stored_host_is_the_runtime_host(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, host="iii.local")
     calls = []
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, stdout='{"code":"III_RUNTIME_STATUS"}')
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -234,52 +300,37 @@ def test_ssh_route_defaults_to_iii_local(monkeypatch, tmp_path):
         == 0
     )
     result = json.loads(stdout.value)
-    assert result["context"]["target"] == "iii@iii.local"
+    assert result["context"] == {"target": "iii@iii.local", "profile": "hil"}
+    assert result["payload"]["host_source"] == "stored"
+    assert result["payload"]["profile_source"] == "provisioned"
     assert "iii@iii.local" in calls[0][0]
 
 
-def test_remote_profile_default_iii_local_selects_runtime_host():
-    assert runtime_routing._command_target(
-        {
-            "III_RUNTIME_API_HOST": "iii.local",
-            "III_RUNTIME_API_URL": "http://iii.local:8765",
-        }
-    ) == ("iii", "iii.local")
-
-
-def test_ssh_route_rejects_conflicting_runtime_host_aliases(monkeypatch, tmp_path):
+def test_shell_host_variables_no_longer_select_the_runtime_host(monkeypatch, tmp_path):
+    # Only --host and the stored host select it; a sourced shell's aliases
+    # (setup_field.bash, setup_hil.bash) do not.
     _root, environment = _native_install(
         tmp_path,
-        III_RUNTIME_TARGET="hil",
         III_SSH_HOST="pi-one.example",
         III_RUNTIME_HOST="pi-two.example",
+        III_RUNTIME_API_URL="http://pi-three.example:8765",
     )
     calls = []
-    monkeypatch.setattr(
-        runtime_routing.subprocess,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs)),
-    )
+    monkeypatch.setattr(runtime_routing.subprocess, "run", _fake_docker_run(calls))
     stdout = _Output()
-    assert (
-        main(["system", "status", "--json"], stdout=stdout, environment=environment)
-        == 20
-    )
-    result = json.loads(stdout.value)
-    assert result["code"] == "III_RUNTIME_HOST_CONFLICT"
-    assert calls == []
+    assert main(["system", "status", "--json"], stdout=stdout, environment=environment) == 0
+    assert json.loads(stdout.value)["context"]["target"] == "devcontainer:dev-123"
 
 
 @pytest.mark.parametrize("argv", [
-    ["--runtime-target", "hil", "--host", "alternate.local", "system", "status", "--json"],
-    ["system", "status", "--runtime-target", "hil", "--host=alternate.local", "--json"],
+    ["--host", "alternate.local", "system", "status", "--json"],
+    ["system", "status", "--host=alternate.local", "--json"],
+    ["system", "status", "--ho", "alternate.local", "--json"],
 ])
-def test_runtime_host_argument_overrides_inherited_aliases(monkeypatch, tmp_path, argv):
+def test_the_host_argument_overrides_the_stored_host(monkeypatch, tmp_path, argv):
     _root, environment = _native_install(
         tmp_path,
-        III_RUNTIME_TARGET="hil",
-        III_SSH_HOST="old.local",
-        III_RUNTIME_HOST="old.local",
+        host="old.local",
         III_RUNTIME_API_URL="http://old.local:8765",
         III_HIL_PI_ADDRESS="10.42.0.15",
     )
@@ -288,22 +339,49 @@ def test_runtime_host_argument_overrides_inherited_aliases(monkeypatch, tmp_path
     def run(command, **kwargs):
         calls.append(command)
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, stdout='{"code":"III_RUNTIME_STATUS"}')
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
     output = _Output()
     assert main(argv, stdout=output, environment=environment) == 0
-    assert json.loads(output.value)["context"]["target"] == "iii@alternate.local"
+    result = json.loads(output.value)
+    assert result["context"]["target"] == "iii@alternate.local"
+    assert result["payload"]["host_source"] == "--host"
     assert "iii@alternate.local" in calls[0]
-    assert "--host" not in calls[-1][-1]
+    assert "--host" not in calls[-1][-1] and "--ho " not in calls[-1][-1]
+    # The stored host is unchanged by --host.
+    assert stored_host.read(environment).host == "old.local"
+
+
+def test_a_malformed_stored_host_file_is_reported_not_ignored(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path)
+    file = stored_host.path(environment)
+    file.parent.mkdir(parents=True)
+    file.write_text("not json", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(runtime_routing.subprocess, "run", lambda command, **kwargs: calls.append(command))
+    stdout = _Output()
+    assert main(["system", "status", "--json"], stdout=stdout, environment=environment) == 20
+    result = json.loads(stdout.value)
+    assert result["code"] == "III_HOST_INVALID"
+    assert str(file) in result["findings"][0]["message"]
+    assert calls == []
+
+
+def test_a_nested_invocation_never_reads_the_stored_host(tmp_path):
+    environment = {"XDG_CONFIG_HOME": str(tmp_path), "III_CLI_NESTED_OUTPUT": "1"}
+    stored_host.write("pi.example", set_by="test", environment=environment)
+    selection = stored_host.select(None, environment)
+    assert selection.host is None and selection.source == stored_host.SOURCE_NONE
+    assert stored_host.select("other.local", environment).host == "other.local"
 
 
 def test_ssh_identity_failure_is_reported_without_remote_mutation(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, profile="deploy", III_RUNTIME_TARGET="real", III_SSH_HOST="pi.example"
+        tmp_path, profile="deploy", host="pi.example"
     )
     calls = []
 
@@ -331,14 +409,14 @@ def _ssh_option_values(command):
 
 def test_ssh_route_is_non_interactive_and_bounded_by_default(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, stdout='{"code":"III_RUNTIME_STATUS"}')
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -361,8 +439,7 @@ def test_ssh_route_is_non_interactive_and_bounded_by_default(monkeypatch, tmp_pa
 def test_ssh_route_timeouts_are_configurable(monkeypatch, tmp_path):
     _root, environment = _native_install(
         tmp_path,
-        III_RUNTIME_TARGET="hil",
-        III_SSH_HOST="pi.example",
+        host="pi.example",
         III_SSH_CONNECT_TIMEOUT_SEC="3",
         III_SSH_SERVER_ALIVE_INTERVAL_SEC="2",
         III_SSH_SERVER_ALIVE_COUNT_MAX="4",
@@ -374,7 +451,7 @@ def test_ssh_route_timeouts_are_configurable(monkeypatch, tmp_path):
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, stdout='{"code":"III_RUNTIME_STATUS"}')
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -393,8 +470,7 @@ def test_invalid_ssh_timeout_configuration_is_rejected_before_ssh(
 ):
     _root, environment = _native_install(
         tmp_path,
-        III_RUNTIME_TARGET="hil",
-        III_SSH_HOST="pi.example",
+        host="pi.example",
         III_SSH_CONNECT_TIMEOUT_SEC=value,
     )
     calls = []
@@ -409,7 +485,7 @@ def test_invalid_ssh_timeout_configuration_is_rejected_before_ssh(
 
 def test_ssh_identity_timeout_is_a_distinct_rejection(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
@@ -431,14 +507,14 @@ def test_ssh_command_timeout_is_a_distinct_failure_with_partial_output(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         raise subprocess.TimeoutExpired(
             command, kwargs["timeout"], output=b"partial status output", stderr=None
         )
@@ -454,30 +530,28 @@ def test_ssh_command_timeout_is_a_distinct_failure_with_partial_output(
     assert "remote command may still be running" in result["findings"][0]["message"]
 
 
-def test_explicit_opti_track_target_overrides_sourced_field_real_default(
+def test_the_provisioned_profile_wins_over_a_sourced_field_shell(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
         tmp_path,
         profile="deploy",
-        III_RUNTIME_TARGET="real",
+        host="pi.example",
         III_SYSTEM_PROFILE="real",
-        III_DEFAULT_TARGET="real",
-        III_SSH_HOST="pi.example",
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append(command)
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity("opti_track"))
         return _completed(command, stdout='{"code":"III_SYSTEM_STATUS_COMPLETED"}')
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
     stdout = _Output()
     assert (
         main(
-            ["--runtime-target", "opti_track", "system", "status", "--json"],
+            ["system", "status", "--json"],
             stdout=stdout,
             environment=environment,
         )
@@ -485,21 +559,30 @@ def test_explicit_opti_track_target_overrides_sourced_field_real_default(
     )
     result = json.loads(stdout.value)
     assert result["context"]["profile"] == "opti_track"
+    assert "source /home/iii/ws/setup/setup_opti_track.bash" in calls[-1][-1]
     assert "III_SYSTEM_PROFILE=opti_track" in calls[-1][-1]
+
+
+def test_the_runtime_target_option_is_gone(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, host="pi.example")
+    monkeypatch.setattr(runtime_routing.subprocess, "run", lambda command, **kwargs: pytest.fail("ran"))
+    stdout = _Output()
+    assert main(["--runtime-target", "hil", "system", "status", "--json"], stdout=stdout,
+                environment=environment) == 64
 
 
 def test_mutating_ssh_forwards_quoted_arguments_and_nested_result(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(
             command,
             stdout=json.dumps(
@@ -515,7 +598,7 @@ def test_mutating_ssh_forwards_quoted_arguments_and_nested_result(
                 "mission",
                 "show",
                 "catalog with spaces",
-                "--runtime-target=hil",
+                "--host=pi.example",
                 "--json",
             ],
             stdout=stdout,
@@ -527,21 +610,21 @@ def test_mutating_ssh_forwards_quoted_arguments_and_nested_result(
     assert "'catalog with spaces'" in remote_command
     assert "CLI_CONFIGURATION=dev" in remote_command
     assert "III_SYSTEM_PROFILE=hil" in remote_command
-    assert "--runtime-target" not in remote_command
+    assert "--host" not in remote_command
     result = json.loads(stdout.value)
     assert result["payload"]["runtime_result"]["code"] == "III_MISSION_CATALOG_SHOW"
 
 
 def test_routed_human_stdout_and_stderr_reach_caller_streams(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(
             command, stdout="runtime status line\n", stderr="runtime diagnostic\n"
         )
@@ -569,14 +652,14 @@ def test_runtime_warning_exit_is_a_warning_not_a_failure(monkeypatch, tmp_path):
     # (warning); the ground computer must report it as completed with a
     # warning, not as III_RUNTIME_ROUTE_FAILED (2026-12-08).
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, code=10, stdout='{"detail":"selected"}', stderr="")
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -595,14 +678,14 @@ def test_child_exit_status_is_retained_under_stable_universal_failure_code(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(
             command, code=17, stdout='{"detail":"failed"}', stderr="failed\n"
         )
@@ -629,7 +712,7 @@ def test_native_api_and_rosbag_commands_route_to_selected_runtime(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     for command_args, expected_fragment in (
         (["api", "status", "--json"], "api status --json"),
@@ -639,7 +722,7 @@ def test_native_api_and_rosbag_commands_route_to_selected_runtime(
         def run(command, **kwargs):
             calls.append((command, kwargs))
             if len(calls) == 1:
-                return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+                return _completed(command, stdout=_identity())
             return _completed(command, stdout='{"code":"III_LOCAL_RESULT"}')
 
         monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -656,14 +739,14 @@ def test_api_logs_follow_streams_over_ssh_with_tty_and_raw_status(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, code=7)
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -684,7 +767,7 @@ def test_api_logs_follow_streams_over_ssh_with_tty_and_raw_status(
 def test_api_logs_follow_streams_over_container_without_output_capture(
     monkeypatch, tmp_path
 ):
-    _root, environment = _native_install(tmp_path, III_RUNTIME_TARGET="sim")
+    _root, environment = _native_install(tmp_path)
     calls = []
 
     def run(command, **kwargs):
@@ -692,7 +775,7 @@ def test_api_logs_follow_streams_over_container_without_output_capture(
         if command[:2] == ["docker", "ps"]:
             return _completed(command, stdout="dev-123\n")
         if "python3" in command and "-c" in command:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, code=9)
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -750,20 +833,20 @@ def test_cli_path_keeps_gc_wrapper_on_host_and_checkout_on_pi(tmp_path):
 
 def test_attach_uses_tty_route_and_propagates_exit_status(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, code=7)
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
     assert (
         main(
-            ["system", "attach", "--runtime-target", "hil"],
+            ["system", "attach"],
             stdin=_TTYInput(),
             environment=environment,
         )
@@ -818,7 +901,7 @@ def test_onboard_profiles_select_supported_local_cli_mode(tmp_path):
         script = (
             f"source {shlex.quote(str(profile))}; "
             "printf '%s|%s|%s|%s' \"$CLI_CONFIGURATION\" "
-            '"$III_SYSTEM_PROFILE" "$III_RUNTIME_TARGET" "${III_SSH_HOST:-}"'
+            '"$III_SYSTEM_PROFILE" "$III_ENVIRONMENT_PROFILE" "${III_SSH_HOST:-}"'
         )
         shell_env = dict(os.environ)
         for key in (
@@ -871,7 +954,7 @@ def test_aircraft_route_setup_adopts_the_provisioned_runtime_contract(tmp_path, 
     route = runtime_routing.RuntimeRoute(
         install_root=tmp_path,
         install_profile="deploy",
-        target=target,
+        profile=target,
         route="ssh",
         endpoint="pi.example",
         target_host="iii@pi.example",
@@ -916,7 +999,7 @@ def test_local_cli_without_native_install_keeps_legacy_dispatch():
     assert (
         runtime_routing.prepare_route(
             ("system", "status"),
-            argparse_namespace(runtime_target="hil"),
+            argparse_namespace(runtime_host="pi.example"),
             {"CLI_CONFIGURATION": "remote"},
         )
         is None
@@ -945,7 +1028,7 @@ def _lifecycle_run(calls, snapshots, *, command_seconds=0.3, code=0):
                 answer = snapshots[-1]
             return _completed(command, stdout=json.dumps(answer) + "\n")
         if len([c for c in calls if "runtime_status" not in c[0][-1]]) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity("opti_track"))
         time.sleep(command_seconds)
         return _completed(command, code=code, stdout="System start complete.\n")
 
@@ -982,7 +1065,7 @@ def _start(environment, *extra):
 
 def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+        tmp_path, profile="deploy", host="pi.example"
     )
     monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
     monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
@@ -993,7 +1076,10 @@ def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path
     )
     code, stdout, stderr = _start(environment)
     assert code == 0, stdout + stderr
-    assert "Waiting for iii@pi.example (opti_track) to start the runtime:" in stderr
+    assert (
+        "Waiting for iii@pi.example (opti_track as provisioned there; stored host) "
+        "to start the runtime:" in stderr
+    )
     assert "progress follows" not in stderr
     assert "system daemon not running yet" in stderr
     assert "system daemon answering" in stderr
@@ -1015,7 +1101,7 @@ def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path
 
 def test_routed_lifecycle_heartbeat_names_what_start_waits_for(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+        tmp_path, profile="deploy", host="pi.example"
     )
     monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
     monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
@@ -1035,7 +1121,7 @@ def test_routed_lifecycle_heartbeat_names_what_start_waits_for(monkeypatch, tmp_
 
 def test_routed_lifecycle_json_output_does_not_poll(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+        tmp_path, profile="deploy", host="pi.example"
     )
     monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
     calls = []
@@ -1050,7 +1136,7 @@ def test_routed_lifecycle_json_output_does_not_poll(monkeypatch, tmp_path):
 
 def test_routed_lifecycle_progress_survives_an_unreadable_probe(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, profile="deploy", III_RUNTIME_TARGET="opti_track", III_SSH_HOST="pi.example"
+        tmp_path, profile="deploy", host="pi.example"
     )
     monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
     calls = []
@@ -1070,14 +1156,14 @@ def test_routed_failure_without_output_names_the_reason_and_next_step(
     monkeypatch, tmp_path
 ):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(
             command,
             code=30,
@@ -1092,12 +1178,17 @@ def test_routed_failure_without_output_names_the_reason_and_next_step(
     assert main(["system", "status"], stdout=stdout, stderr=stderr, environment=environment) == 30
     assert "setlocale" not in stderr.value
     assert "System is not booted." in stderr.value
-    assert "iii system status failed on iii@pi.example (hil)." in stdout.value
+    assert (
+        "iii system status failed on iii@pi.example (hil as provisioned there; stored host)."
+        in stdout.value
+    )
     assert (
         "the command failed on iii@pi.example with exit status 30: System is not booted."
         in stdout.value
     )
-    assert "iii --runtime-target hil --host pi.example system status" in stdout.value
+    # The stored host is the runtime host: the next step needs no --host.
+    assert "  iii system status\n" in stdout.value
+    assert "Host pi.example is this computer's stored host" in stdout.value
     assert stdout.value.rstrip().splitlines()[-1] == (
         "Result: FAILED \u2014 iii system status on iii@pi.example (hil) \u00b7 exit 30"
     )
@@ -1105,14 +1196,14 @@ def test_routed_failure_without_output_names_the_reason_and_next_step(
 
 def test_routed_command_marks_the_remote_output_as_nested(monkeypatch, tmp_path):
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
         if len(calls) == 1:
-            return _completed(command, stdout=json.dumps({"sha256": EXPECTED_HASH}))
+            return _completed(command, stdout=_identity())
         return _completed(command, stdout="ok\n")
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)
@@ -1126,7 +1217,7 @@ def test_routed_output_reaches_a_real_terminal(tmp_path):
     failure showed only its exit status. Runs the CLI as its own process so
     stdout is a real file descriptor."""
     _root, environment = _native_install(
-        tmp_path, III_RUNTIME_TARGET="hil", III_SSH_HOST="pi.example"
+        tmp_path, host="pi.example"
     )
     script = tmp_path / "routed.py"
     script.write_text(
@@ -1137,7 +1228,7 @@ def test_routed_output_reaches_a_real_terminal(tmp_path):
         "def run(command, **kwargs):\n"
         "    calls.append(command)\n"
         "    if len(calls) == 1:\n"
-        f"        return subprocess.CompletedProcess(command, 0, json.dumps({{'sha256': {EXPECTED_HASH!r}}}), '')\n"
+        f"        return subprocess.CompletedProcess(command, 0, json.dumps({{'sha256': {EXPECTED_HASH!r}, 'profile': 'hil'}}), '')\n"
         "    return subprocess.CompletedProcess(command, 30, "
         "'iii system start failed.\\n\\nSystem is not booted.\\n', '')\n"
         "runtime_routing.subprocess.run = run\n"

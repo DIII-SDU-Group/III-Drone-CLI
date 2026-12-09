@@ -7,7 +7,7 @@ import re
 import shlex
 import subprocess
 
-from . import host_resolution, px4_baseline, px4_reboot
+from . import host_resolution, px4_baseline, px4_reboot, stored_host
 from .result import CommandResult, Finding, NextAction, Outcome
 
 
@@ -64,8 +64,8 @@ def _marker(output: str, name: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def _remote_script(requested: str | None) -> str:
-    """One read-only SSH script; the profile defaults to the Pi's provisioned one."""
+def _remote_script() -> str:
+    """One read-only SSH script for the profile provisioned on the Pi."""
 
     port_cases = " ".join(
         f"{profile}) dds={dds}; mavlink={mavlink} ;;"
@@ -74,8 +74,7 @@ def _remote_script(requested: str | None) -> str:
     return (
         f"provisioned=$(sed -n 's/^III_SYSTEM_PROFILE=//p' {_RUNTIME_ENV} 2>/dev/null | head -n 1); "
         'echo "III_PX4_PROVISIONED_PROFILE=${provisioned}"; '
-        f"profile={shlex.quote(requested or '')}; "
-        'profile="${profile:-$provisioned}"; '
+        'profile="${provisioned}"; '
         'echo "III_PX4_INSPECTED_PROFILE=${profile}"; '
         f"case \"$profile\" in {port_cases} "
         "*) echo III_PX4_PROFILE_UNKNOWN; exit 0 ;; esac; "
@@ -105,15 +104,14 @@ def _remote_script(requested: str | None) -> str:
 
 def inspect(args: argparse.Namespace) -> CommandResult:
     target = f"{args.user}@{args.host}"
-    requested = getattr(args, "profile", None)
     command = [
-        "ssh", *host_resolution.ssh_options(args.host), target, _remote_script(requested)
+        "ssh", *host_resolution.ssh_options(args.host), target, _remote_script()
     ]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     failed = completed.returncode != 0
     output = completed.stdout
     provisioned = _marker(output, "III_PX4_PROVISIONED_PROFILE") or None
-    profile = requested or provisioned
+    profile = provisioned
     ports = _PROFILE_PORTS.get(profile) if profile else None
     dds_domain = _marker(output, "III_PX4_DDS_DOMAIN") or None
     findings: tuple[Finding, ...] = ()
@@ -123,9 +121,9 @@ def inspect(args: argparse.Namespace) -> CommandResult:
         findings = (
             Finding(
                 "III_PX4_PROFILE_UNKNOWN",
-                f"{_RUNTIME_ENV} on the Pi names no PX4 transport profile "
-                f"(found {provisioned!r}); provision the Pi or pass "
-                "--profile real|opti_track|hil.",
+                f"{_RUNTIME_ENV} on {args.host} names no provisioned profile "
+                f"(found {provisioned!r}); provision the Pi with 'iii host provision "
+                f"--host {args.host} --profile real|opti_track|hil'.",
                 severity="warning",
                 field="profile",
             ),
@@ -165,15 +163,6 @@ def inspect(args: argparse.Namespace) -> CommandResult:
             for code, present, message in checks
             if not present
         )
-        if provisioned and requested and provisioned != requested:
-            findings += (
-                Finding(
-                    "III_PX4_PROFILE_MISMATCH",
-                    f"the Pi is provisioned for {provisioned}, but {requested} was inspected.",
-                    severity="warning",
-                    field="profile",
-                ),
-            )
     incomplete = not failed and bool(findings)
     label = profile or "unknown"
     return CommandResult(
@@ -217,20 +206,15 @@ def inspect(args: argparse.Namespace) -> CommandResult:
 def initialize(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="px4_command")
     inspect_parser = subparsers.add_parser(
-        "inspect", help="read the Pi-side PX4 Ethernet, UDP, and DDS link state"
-    )
-    inspect_parser.add_argument("--host", default="iii.local")
-    inspect_parser.add_argument("--user", default="iii")
-    inspect_parser.add_argument(
-        "--profile",
-        choices=tuple(_PROFILE_PORTS),
-        default=None,
-        help=(
-            "PX4 transport profile: real/opti_track use DDS UDP 8888 and MAVLink "
-            "14540, hil uses 8889 and 14542 (default: the profile provisioned "
-            "in /etc/iii/runtime.env on the Pi)"
+        "inspect",
+        help="read the Pi-side PX4 Ethernet, UDP, and DDS link state",
+        description=(
+            "Inspect the PX4 link of the profile provisioned on the Pi (/etc/iii/runtime.env): "
+            "real/opti_track use DDS UDP 8888 and MAVLink 14540, hil uses 8889 and 14542."
         ),
     )
+    stored_host.add_host_option(inspect_parser)
+    inspect_parser.add_argument("--user", default="iii")
     inspect_parser.set_defaults(func=inspect, _iii_mutating=False)
     px4_baseline.initialize(subparsers)
     px4_reboot.initialize(subparsers)

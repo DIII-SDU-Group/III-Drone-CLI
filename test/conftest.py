@@ -53,3 +53,13 @@ def _private_ground_control_pin(monkeypatch, tmp_path):
     """Never read or update the real ~/.config/iii-ground-control.env."""
 
     monkeypatch.setenv("III_GC_ENV_FILE", str(tmp_path / "no-ground-control.env"))
+
+
+@pytest.fixture(autouse=True)
+def _private_stored_host(monkeypatch, tmp_path):
+    """Never read or write the real ~/.config/iii/host.json (iii host set)."""
+
+    from iii import stored_host
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setattr(stored_host, "_default_config_home", lambda: tmp_path / "home-config")

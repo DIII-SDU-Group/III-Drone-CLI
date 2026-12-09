@@ -62,8 +62,10 @@ class _Completed:
 def _provision(monkeypatch, pin: Path, profile: str, *extra: str, gui: str = "not_running"):
     """Run `iii host provision` against fake Ansible/SSH; returns (status, result, restarts)."""
 
-    from iii import host
+    from iii import host, stored_host
 
+    # This computer already stores the host, so provisioning leaves it alone.
+    stored_host.write("iii.local", set_by="test")
     monkeypatch.setenv("III_GC_ENV_FILE", str(pin))
     monkeypatch.setattr("iii.host.shutil.which", lambda _: "/usr/bin/ansible-playbook")
     monkeypatch.setattr("iii.host.subprocess.run", lambda *a, **k: _Completed())

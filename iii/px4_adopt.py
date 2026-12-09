@@ -659,7 +659,7 @@ def _adopted(
     if profile in CHECKED_PROFILES:
         actions.append(
             NextAction(
-                ("iii", "deploy", "dev", "--host", args.host),
+                ("iii", "deploy", "dev", *baseline_command._host_arguments(args)),
                 "The Pi checks the flight controller against its own copy of the baseline "
                 "before every boot and start: deploy the adopted baseline to it.",
                 mutating=True,

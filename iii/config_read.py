@@ -11,9 +11,9 @@ Two sides are read, and nothing is written to either:
 - this checkout: the tracked defaults, the parameter manifest and the
   runtime-profile to parameter-family mapping (``profiles.json``).
 
-From a ground computer the runtime host is the one ``--host`` names (or the
-selected runtime target's), as for ``iii flight-data``; on the runtime host
-itself it is the local Runtime API.
+From a ground computer the runtime host is the one ``--host`` names, else the
+stored host (``iii host set``), as for ``iii flight-data``; with neither, and on
+the runtime host itself, it is the local Runtime API.
 """
 
 from __future__ import annotations
@@ -280,6 +280,13 @@ class Runtime:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.where = where(args)
+        selection = getattr(args, "_iii_host_selection", None)
+        # The host and where it came from (--host or the stored host), for errors.
+        self.described = (
+            selection.describe()
+            if selection is not None and selection.host is not None
+            else f"{self.where} (no --host and no stored host)"
+        )
         self._client: RuntimeApiClient | None = None
         self._state: dict[str, Any] | None = None
         self._state_problem: str | None = None
@@ -305,7 +312,7 @@ class Runtime:
             except RuntimeApiError as exc:
                 code = _http_status(exc)
                 if code is None:
-                    raise ConfigReadError(f"the runtime host {self.where} cannot be reached: {exc}") from None
+                    raise ConfigReadError(f"the runtime host {self.described} cannot be reached: {exc}") from None
                 self._state_problem = (
                     "the configuration server is not running (III is shut down, or the server is "
                     "starting or restarting)"
@@ -331,30 +338,33 @@ class Runtime:
                     "deploy this workspace to it (iii deploy dev --build)"
                 ) from None
             if code is None:
-                raise ConfigReadError(f"the runtime host {self.where} cannot be reached: {exc}") from None
+                raise ConfigReadError(f"the runtime host {self.described} cannot be reached: {exc}") from None
             raise ConfigReadError(f"{profile or 'the host'}: {exc}") from None
         if living.get("exists") and living.get("content") is not None:
             _content(living["content"], living.get("content_sha256"), f"{living.get('runtime_profile')} set {living.get('reference')}")
         return living
 
     def default_profile(self) -> str:
-        """The profile when none is named: the runtime target, else what the host runs."""
+        """The profile when none is named: the one provisioned on the host, else what it runs."""
 
         args, env = self.args, environment(self.args)
-        chosen = (
-            getattr(args, "profile", None)
-            or getattr(args, "runtime_target", None)
-            or env.get("III_RUNTIME_TARGET")
-            or self.running_profile()
-        )
+        # The running profile is the one the host's configuration server runs,
+        # which is the profile provisioned on it; with III shut down, the
+        # Runtime API reports the provisioned one (host_profile).
+        chosen = getattr(args, "profile", None) or self.running_profile()
         if not chosen:
             try:
                 chosen = self.living(None).get("host_profile")
             except ConfigReadError:
                 chosen = None
-        chosen = chosen or env.get("III_SYSTEM_PROFILE")
+        if not chosen and not getattr(args, "runtime_host", None):
+            # This computer's own runtime (on the Pi itself or in the devcontainer).
+            chosen = env.get("III_SYSTEM_PROFILE")
         if chosen not in PROFILES:
-            raise ConfigReadError("select the runtime profile with --profile sim|hil|real|opti_track")
+            raise ConfigReadError(
+                f"the runtime host {self.described} reports no runtime profile; name one "
+                "with --profile sim|hil|real|opti_track"
+            )
         return str(chosen)
 
     def read(self, profile: str, local_schema: Mapping[str, Mapping[str, Any]]) -> ProfileRead:

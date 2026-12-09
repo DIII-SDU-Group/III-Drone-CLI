@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import deploy_missions, developer_deploy
+from . import deploy_missions, developer_deploy, stored_host
 
 
 def _positive_int(value: str) -> int:
@@ -21,7 +21,7 @@ def initialize(parser: argparse.ArgumentParser) -> None:
         "dev",
         help="synchronize an editable workspace directly over ordinary SSH and rsync",
     )
-    developer_parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(developer_parser)
     developer_parser.add_argument("--user", default="iii", help="interactive SSH user")
     developer_parser.add_argument(
         "--remote-workspace", default="/home/iii/ws", help="editable remote workspace"
@@ -113,7 +113,7 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     status_parser = subparsers.add_parser(
         "status", help="inspect editable-workspace runtime services over ordinary SSH"
     )
-    status_parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(status_parser)
     status_parser.add_argument("--user", default="iii", help="interactive SSH user")
     status_parser.set_defaults(func=developer_deploy.status, _iii_mutating=False)
 

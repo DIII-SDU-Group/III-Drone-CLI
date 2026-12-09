@@ -1,4 +1,12 @@
-"""Fail-closed routing for native GC commands that control an III runtime."""
+"""Fail-closed routing for native GC commands that control an III runtime.
+
+The runtime host is the one ``--host`` names, else this computer's stored host
+(``iii host set``, :mod:`iii.stored_host`), else none: the local runtime, this
+checkout's SIM devcontainer. Its profile is never chosen here: on a Pi it is
+the profile provisioned in the Pi's ``/etc/iii/runtime.env``
+(``III_SYSTEM_PROFILE``, written by ``iii host provision --profile``), read in
+the same SSH call that checks the Pi's CLI checkout; the devcontainer is SIM.
+"""
 
 from __future__ import annotations
 
@@ -13,17 +21,20 @@ import time
 from typing import Any, Mapping, Sequence, TextIO
 from urllib.parse import urlsplit
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outcome
 
 
-TARGETS = ("sim", "hil", "real", "opti_track")
-TARGET_PROFILES = {target: target for target in TARGETS}
-ALLOWED_TARGETS = {"dev": {"sim", "hil"}, "deploy": {"real", "opti_track"}}
+PROFILES = ("sim", "hil", "real", "opti_track")
+# The profiles a Pi can be provisioned with (iii host provision --profile).
+PROVISIONED_PROFILES = ("hil", "real", "opti_track")
+ALLOWED_PROFILES = {"dev": {"sim", "hil"}, "deploy": {"real", "opti_track"}}
+RUNTIME_ENV = "/etc/iii/runtime.env"
 # payload: the gripper commands run on the runtime host, beside its ROS graph.
 RUNTIME_PATHS = {"system", "mission", "api", "flight-data", "viz", "payload", "overview"}
 # `iii config` commands that run here and read the runtime host through its
-# Runtime API (--host, --runtime-target); adopt writes this checkout only.
+# Runtime API (the selected host, else the local one); adopt writes this
+# checkout only.
 CONFIG_API_PATHS = {
     ("config", "status"),
     ("config", "diff"),
@@ -51,6 +62,14 @@ DEFAULT_COMMAND_TIMEOUT_SEC = 300.0
 _TREE_IDENTITY_SCRIPT = r"""
 import hashlib, json, os, sys
 root = sys.argv[1]
+profile = None
+try:
+    for line in open(sys.argv[2], encoding='utf-8'):
+        key, _, value = line.strip().partition('=')
+        if key == 'III_SYSTEM_PROFILE':
+            profile = value.strip() or None
+except OSError:
+    pass
 records = []
 for directory, subdirectories, filenames in os.walk(root):
     subdirectories[:] = [name for name in subdirectories if name not in {'.git', '__pycache__', 'node_modules', 'dist', 'build', '.pytest_cache'} and not name.endswith('.egg-info')]
@@ -64,7 +83,7 @@ for directory, subdirectories, filenames in os.walk(root):
             records.append({'path': relative, 'sha256': digest})
 records.sort(key=lambda item: item['path'])
 encoded = json.dumps(records, sort_keys=True, separators=(',', ':')).encode()
-print(json.dumps({'sha256': hashlib.sha256(encoded).hexdigest()}))
+print(json.dumps({'sha256': hashlib.sha256(encoded).hexdigest(), 'profile': profile}))
 """.strip()
 
 # Lifecycle commands (boot, start, stop, restart, shutdown) are single
@@ -174,35 +193,31 @@ class RuntimeRoutingError(RuntimeError):
         self.code = code
 
 
-def add_target_arguments(parser: argparse.ArgumentParser) -> None:
-    """Accept target selection before, between, or after runtime subcommands."""
+HOST_HELP = (
+    "the runtime host (hostname or IPv4 address) for this command only; default: "
+    "this computer's stored host ('iii host set'), else the local SIM devcontainer"
+)
 
-    parser.add_argument(
-        "--runtime-target",
-        choices=TARGETS,
-        default=None,
-        help="select the SIM, HIL, real, or OptiTrack runtime",
-    )
+
+def add_host_arguments(parser: argparse.ArgumentParser) -> None:
+    """Accept --host before, between, or after runtime subcommands."""
+
     parser.add_argument(
         "--host",
         dest="runtime_host",
         default=None,
-        help="override the selected remote runtime hostname or IPv4 address",
+        metavar="HOST",
+        help=HOST_HELP,
     )
 
     def visit(current: argparse.ArgumentParser, path: tuple[str, ...]) -> None:
         if path and (path[0] in RUNTIME_PATHS or path[:2] in CONFIG_RUNTIME_PATHS):
             current.add_argument(
-                "--runtime-target",
-                choices=TARGETS,
-                default=argparse.SUPPRESS,
-                help=argparse.SUPPRESS,
-            )
-            current.add_argument(
                 "--host",
                 dest="runtime_host",
                 default=argparse.SUPPRESS,
-                help=argparse.SUPPRESS,
+                metavar="HOST",
+                help=HOST_HELP,
             )
         for action in current._actions:
             if isinstance(action, argparse._SubParsersAction):
@@ -249,7 +264,7 @@ def _load_install(environment: Mapping[str, str]) -> tuple[Path, dict[str, Any]]
             f"native GC install metadata has an unsupported schema: {manifest_path}",
         )
     profile = value.get("profile")
-    if profile not in ALLOWED_TARGETS:
+    if profile not in ALLOWED_PROFILES:
         raise RuntimeRoutingError(
             "III_GC_INSTALL_PROFILE_INVALID",
             f"native GC install profile must be dev or deploy, got {profile!r}",
@@ -281,106 +296,12 @@ def _load_install(environment: Mapping[str, str]) -> tuple[Path, dict[str, Any]]
     return root, value
 
 
-def _selected_target(
-    args: argparse.Namespace,
-    environment: Mapping[str, str],
-    *,
-    install_profile: str,
-) -> str:
-    command_target = getattr(args, "runtime_target", None)
-    environment_target = environment.get("III_RUNTIME_TARGET")
-    # A sourced shell profile supplies a default. The operator's explicit
-    # per-command selection takes precedence (e.g. field real -> OptiTrack).
-    target = command_target or environment_target
-    if not target:
-        safe_sim_default = (
-            install_profile == "dev"
-            and environment.get("CLI_CONFIGURATION") == "dev"
-            and environment.get("III_SYSTEM_PROFILE") == "sim"
-            and environment.get("III_DEFAULT_TARGET") == "sim"
-        )
-        if safe_sim_default:
-            target = "sim"
-        else:
-            raise RuntimeRoutingError(
-                "III_RUNTIME_TARGET_REQUIRED",
-                "select a runtime with --runtime-target sim|hil|real|opti_track or set III_RUNTIME_TARGET.",
-            )
-    if target not in ALLOWED_TARGETS[install_profile]:
-        allowed = ", ".join(sorted(ALLOWED_TARGETS[install_profile]))
-        raise RuntimeRoutingError(
-            "III_RUNTIME_TARGET_PROFILE_MISMATCH",
-            f"runtime target {target!r} is not allowed by the native {install_profile} install profile (allowed: {allowed}).",
-        )
-    requested_profile = getattr(args, "profile", None)
-    if requested_profile and requested_profile != TARGET_PROFILES[target]:
-        raise RuntimeRoutingError(
-            "III_RUNTIME_PROFILE_CONFLICT",
-            f"--profile={requested_profile} conflicts with runtime target {target!r}.",
-        )
-    return target
+def host_arguments(selection: stored_host.HostSelection | None) -> tuple[str, ...]:
+    """``--host`` for a suggested command: only when this one was given it."""
 
-
-def _command_target(environment: Mapping[str, str]) -> tuple[str, str]:
-    aliases: list[tuple[str, str]] = []
-    named_host_profile = environment.get("III_RUNTIME_HOST_PROFILE") in {"field", "hil"}
-    for key in (
-        "III_SSH_HOST",
-        "III_RUNTIME_HOST",
-        "III_RUNTIME_API_HOST",
-        "III_HIL_PI_ADDRESS",
-    ):
-        value = environment.get(key, "").strip()
-        if (
-            key == "III_RUNTIME_API_HOST"
-            and value.lower() == "iii.local"
-            and not named_host_profile
-        ):
-            continue
-        if value:
-            aliases.append((key, value))
-    runtime_api_url = environment.get("III_RUNTIME_API_URL", "").strip()
-    if runtime_api_url:
-        try:
-            parsed = urlsplit(runtime_api_url)
-            api_host = parsed.hostname
-        except ValueError as exc:
-            raise RuntimeRoutingError(
-                "III_RUNTIME_HOST_INVALID",
-                "III_RUNTIME_API_URL is not a valid URL and cannot identify the runtime host.",
-            ) from exc
-        if not api_host:
-            raise RuntimeRoutingError(
-                "III_RUNTIME_HOST_INVALID",
-                "III_RUNTIME_API_URL must include a hostname when selecting an SSH runtime.",
-            )
-        if (
-            aliases
-            or api_host.lower() != "iii.local"
-            or environment.get("III_RUNTIME_HOST_PROFILE") in {"field", "hil"}
-        ):
-            aliases.append(("III_RUNTIME_API_URL", api_host))
-    if not aliases:
-        return environment.get("III_SSH_USER") or "iii", "iii.local"
-    normalized = {value.rstrip(".").lower() for _key, value in aliases}
-    if len(normalized) != 1:
-        details = ", ".join(f"{key}={value}" for key, value in aliases)
-        raise RuntimeRoutingError(
-            "III_RUNTIME_HOST_CONFLICT",
-            f"runtime host aliases disagree ({details}); correct the environment before routing.",
-        )
-    host = aliases[0][1]
-    if (
-        any(character.isspace() for character in host)
-        or "@" in host
-        or host.startswith("-")
-    ):
-        raise RuntimeRoutingError(
-            "III_RUNTIME_HOST_INVALID",
-            "runtime host aliases must contain a hostname or address only; configure SSH user separately with III_SSH_USER.",
-        )
-    user = environment.get("III_SSH_USER") or "iii"
-    return user, host
+    if selection is not None and selection.source == stored_host.SOURCE_OPTION and selection.host:
+        return ("--host", selection.host)
+    return ()
 
 
 def with_runtime_host(environment: Mapping[str, str], host: str) -> dict[str, str]:
@@ -533,7 +454,8 @@ def _describe_timeout(route: str, endpoint: str, user: str, seconds: float) -> s
 class RuntimeRoute:
     install_root: Path
     install_profile: str
-    target: str
+    # The runtime profile: the one provisioned on the Pi, or sim in the devcontainer.
+    profile: str
     route: str
     endpoint: str
     target_host: str
@@ -545,12 +467,24 @@ class RuntimeRoute:
     # HostName/HostKeyAlias when an unresolvable .local name uses its last
     # known address (iii.host_resolution); empty otherwise.
     ssh_host_options: tuple[str, ...] = ()
+    # Where the host came from (--host, stored, none: the devcontainer).
+    selection: stored_host.HostSelection = stored_host.HostSelection(None, stored_host.SOURCE_NONE)
 
     @property
-    def plan(self) -> dict[str, str]:
+    def where(self) -> str:
+        """The runtime host, its profile and where both came from, in words."""
+
+        if self.route == "container":
+            return f"{self.target_host} (sim; this checkout's devcontainer, no --host and no stored host)"
+        return f"{self.target_host} ({self.profile} as provisioned there; {self.selection.origin})"
+
+    @property
+    def plan(self) -> dict[str, Any]:
         return {
-            "schema": "iii.runtime-route/v1",
-            "runtime_target": self.target,
+            "schema": "iii.runtime-route/v2",
+            "runtime_profile": self.profile,
+            "profile_source": "devcontainer" if self.route == "container" else "provisioned",
+            "host_source": self.selection.source,
             "route": self.route,
             "target_host": self.target_host,
             "checkout": self.checkout,
@@ -561,7 +495,7 @@ class RuntimeRoute:
     def _command(
         self, argv: Sequence[str], *, output: str, mutating: bool
     ) -> list[str]:
-        forwarded = _strip_runtime_target(argv)
+        forwarded = _strip_host(argv)
         if output == "json":
             forwarded.append("--json")
         if mutating:
@@ -606,8 +540,6 @@ class RuntimeRoute:
                 "III_GC_INSTALL_ROOT",
                 "-u",
                 "III_GC_INSTALL_PROFILE",
-                "-u",
-                "III_RUNTIME_TARGET",
                 "bash",
                 "-lc",
                 setup_and_exec,
@@ -617,15 +549,15 @@ class RuntimeRoute:
             "hil": "setup_hil.bash",
             "real": "setup_real.bash",
             "opti_track": "setup_opti_track.bash",
-        }[self.target]
+        }[self.profile]
         profile_path = f"{REMOTE_WORKSPACE}/setup/{setup_profile}"
         setup_and_exec = (
-            "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE III_RUNTIME_TARGET "
+            "unset III_GC_INSTALL_ROOT III_GC_INSTALL_PROFILE "
             "III_RUNTIME_API_URL III_RUNTIME_API_HOST; "
             f"source {shlex.quote(profile_path)}; "
             "export CLI_CONFIGURATION=dev; "
-            f"export III_SYSTEM_PROFILE={shlex.quote(self.target)}; "
-            f"export III_ENVIRONMENT_PROFILE={shlex.quote(self.target)}; "
+            f"export III_SYSTEM_PROFILE={shlex.quote(self.profile)}; "
+            f"export III_ENVIRONMENT_PROFILE={shlex.quote(self.profile)}; "
             f"export {NESTED_OUTPUT_ENV}=1; "
             f"exec {program}"
         )
@@ -706,8 +638,8 @@ class RuntimeRoute:
         }
         if remote_result is not None:
             route_payload["runtime_result"] = remote_result
-        command = "iii " + " ".join(_strip_runtime_target(argv))
-        where = f"{self.target_host} ({self.target})"
+        command = "iii " + " ".join(_strip_host(argv))
+        where = self.where
         if completed.returncode == Outcome.WARNING.exit_code:
             # The runtime host completed the command with a warning (for
             # example an experimental mission selected): its own output
@@ -718,7 +650,7 @@ class RuntimeRoute:
                 summary=f"{command} completed on {where} with a warning.",
                 code="III_RUNTIME_ROUTE_COMPLETED_WITH_WARNING",
                 target=self.target_host,
-                profile=self.target,
+                profile=self.profile,
                 findings=(
                     Finding(
                         "III_RUNTIME_ROUTE_COMPLETED_WITH_WARNING",
@@ -750,7 +682,7 @@ class RuntimeRoute:
                 summary=f"{command} failed on {where}.",
                 code="III_RUNTIME_ROUTE_FAILED",
                 target=self.target_host,
-                profile=self.target,
+                profile=self.profile,
                 findings=(Finding("III_RUNTIME_ROUTE_FAILED", message),),
                 payload_schema="iii.runtime-route-result/v1",
                 payload={**route_payload, "display": display},
@@ -759,18 +691,10 @@ class RuntimeRoute:
                 # and next steps explain the failure.
                 next_actions=() if remote_output else (
                     NextAction(
-                        (
-                            "iii",
-                            "--runtime-target",
-                            self.target,
-                            "--host",
-                            self.endpoint,
-                            "system",
-                            "status",
-                        ),
+                        ("iii", "system", "status", *host_arguments(self.selection)),
                         "See what the runtime on the aircraft is doing before retrying.",
                         target=self.target_host,
-                        profile=self.target,
+                        profile=self.profile,
                     ),
                 ),
                 terminal_reason="The command failed on the runtime host; its exit status and output were retained.",
@@ -781,7 +705,7 @@ class RuntimeRoute:
             summary=f"{command} completed on {where}.",
             code="III_RUNTIME_ROUTE_COMPLETED",
             target=self.target_host,
-            profile=self.target,
+            profile=self.profile,
             payload_schema="iii.runtime-route-result/v1",
             payload={**route_payload, "display": display},
             show_summary=not remote_output,
@@ -806,7 +730,7 @@ class RuntimeRoute:
 
         thread = threading.Thread(target=worker, daemon=True)
         started = time.monotonic()
-        operation = " ".join(_strip_runtime_target(argv))
+        operation = " ".join(_strip_host(argv))
 
         def say(text: str) -> None:
             elapsed = time.monotonic() - started
@@ -814,7 +738,7 @@ class RuntimeRoute:
             progress.flush()
 
         action = _PROGRESS_ACTIONS.get(tuple(operation.split()[:2]), operation)
-        progress.write(f"Waiting for {self.target_host} ({self.target}) to {action}:\n")
+        progress.write(f"Waiting for {self.where} to {action}:\n")
         progress.flush()
         thread.start()
         previous: dict[str, str] = {}
@@ -894,10 +818,10 @@ class RuntimeRoute:
         return CommandResult(
             command="iii " + " ".join(argv),
             outcome=Outcome.FAILED,
-            summary="The selected runtime command timed out.",
+            summary=f"The command on {self.where} timed out.",
             code="III_RUNTIME_ROUTE_TIMEOUT",
             target=self.target_host,
-            profile=self.target,
+            profile=self.profile,
             findings=(Finding("III_RUNTIME_ROUTE_TIMEOUT", message),),
             payload_schema="iii.runtime-route-result/v1",
             payload={
@@ -913,13 +837,12 @@ class RuntimeRoute:
 
 
 def _routing_option(name: str) -> bool:
-    """--runtime-target or --host, also abbreviated as argparse accepts them."""
-    return (len(name) >= len("--run") and "--runtime-target".startswith(name)) or (
-        len(name) >= len("--ho") and "--host".startswith(name)
-    )
+    """--host, also abbreviated as argparse accepts it."""
+    return len(name) >= len("--ho") and "--host".startswith(name)
 
 
-def _strip_runtime_target(argv: Sequence[str]) -> list[str]:
+def _strip_host(argv: Sequence[str]) -> list[str]:
+    """The command line for the runtime host, which acts on its own runtime."""
     result: list[str] = []
     index = 0
     while index < len(argv):
@@ -939,9 +862,23 @@ def _verify_identity(
     endpoint: str,
     user: str,
     expected: str,
+    where: str,
     timeouts: RouteTimeouts = RouteTimeouts(),
     ssh_host_options: Sequence[str] = (),
-) -> str:
+) -> tuple[str, str | None]:
+    """The runtime host's CLI checkout hash and the profile provisioned on it.
+
+    One call answers both; the profile is ``III_SYSTEM_PROFILE`` in the host's
+    ``/etc/iii/runtime.env`` (None where there is none, as in the devcontainer).
+    """
+
+    identity = [
+        "python3",
+        "-c",
+        _TREE_IDENTITY_SCRIPT,
+        f"{REMOTE_WORKSPACE}/{CLI_TREE_RELATIVE}",
+        RUNTIME_ENV,
+    ]
     if route == "container":
         command = [
             "docker",
@@ -951,27 +888,16 @@ def _verify_identity(
             "--workdir",
             REMOTE_WORKSPACE,
             endpoint,
-            "python3",
-            "-c",
-            _TREE_IDENTITY_SCRIPT,
-            f"{REMOTE_WORKSPACE}/{CLI_TREE_RELATIVE}",
+            *identity,
         ]
     else:
-        identity_command = shlex.join(
-            [
-                "python3",
-                "-c",
-                _TREE_IDENTITY_SCRIPT,
-                f"{REMOTE_WORKSPACE}/{CLI_TREE_RELATIVE}",
-            ]
-        )
         command = [
             "ssh",
             "-T",
             *timeouts.ssh_options(),
             *ssh_host_options,
             f"{user}@{endpoint}",
-            identity_command,
+            shlex.join(identity),
         ]
     try:
         completed = _run(
@@ -980,28 +906,107 @@ def _verify_identity(
     except subprocess.TimeoutExpired as exc:
         raise RuntimeRoutingError(
             "III_RUNTIME_ROUTE_TIMEOUT",
-            "could not verify the selected runtime CLI checkout: "
+            f"could not reach the runtime host {where}: "
             + _describe_timeout(route, endpoint, user, float(exc.timeout))
             + " (III_RUNTIME_ROUTE_IDENTITY_TIMEOUT_SEC adjusts this bound).",
         ) from exc
     if completed.returncode:
         detail = (
-            completed.stderr.strip()
+            _operator_stderr(completed.stderr or "").strip()
             or f"identity check exited with status {completed.returncode}"
         )
         raise RuntimeRoutingError(
             "III_RUNTIME_IDENTITY_UNVERIFIABLE",
-            f"could not verify the selected runtime CLI checkout: {detail}",
+            f"could not reach the runtime host {where} or verify its III CLI checkout: {detail}",
         )
     response = _json_object(completed.stdout, "selected runtime")
     observed = response.get("sha256")
     if not isinstance(observed, str) or observed.lower() != expected.lower():
         raise RuntimeRoutingError(
             "III_RUNTIME_CHECKOUT_MISMATCH",
-            "selected runtime CLI content does not match the native GC install checkout "
-            f"(expected {expected}, observed {observed!r}).",
+            f"the III CLI on the runtime host {where} does not match this computer's "
+            f"installed checkout (expected {expected}, observed {observed!r}); deploy this "
+            "checkout to it (iii deploy dev) or reinstall this computer's CLI from the "
+            "checkout the host runs.",
         )
-    return observed
+    profile = response.get("profile")
+    return observed, (str(profile) if profile else None)
+
+
+PROVISIONED_PROFILE_SCRIPT = (
+    f"sed -n 's/^III_SYSTEM_PROFILE=//p' {RUNTIME_ENV} 2>/dev/null | head -n 1"
+)
+
+
+def provisioned_profile_command(host: str, environment: Mapping[str, str]) -> list[str]:
+    """A read-only SSH command that prints the profile provisioned on ``host``."""
+
+    try:
+        options = host_resolution.ssh_options(host)
+    except host_resolution.HostResolutionError as exc:
+        raise RuntimeRoutingError(exc.code, str(exc)) from exc
+    user = environment.get("III_SSH_USER") or "iii"
+    return [
+        "ssh",
+        "-T",
+        *RouteTimeouts.from_environment(environment).ssh_options(),
+        *options,
+        f"{user}@{host}",
+        PROVISIONED_PROFILE_SCRIPT,
+    ]
+
+
+def provisioned_profile(completed: subprocess.CompletedProcess[str], where: str) -> str:
+    """The profile from :func:`provisioned_profile_command`'s output, or why there is none."""
+
+    if completed.returncode:
+        detail = _operator_stderr(completed.stderr or "").strip().splitlines()
+        raise RuntimeRoutingError(
+            "III_RUNTIME_IDENTITY_UNVERIFIABLE",
+            f"the profile provisioned on the runtime host {where} could not be read: "
+            + (detail[-1] if detail else f"ssh exited {completed.returncode}"),
+        )
+    lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+    profile = lines[-1] if lines else ""
+    if profile not in PROVISIONED_PROFILES:
+        raise RuntimeRoutingError(
+            "III_HOST_NOT_PROVISIONED",
+            f"the runtime host {where} has no provisioned profile ({RUNTIME_ENV} names "
+            f"{profile or 'none'}); provision it with 'iii host provision --profile "
+            "real|opti_track|hil'.",
+        )
+    return profile
+
+
+def _devcontainer(checkout: str, selection: stored_host.HostSelection) -> str:
+    completed = _run(
+        [
+            "docker",
+            "ps",
+            "--filter",
+            f"label=devcontainer.local_folder={checkout}",
+            "--format",
+            "{{.ID}}",
+        ],
+        capture_output=True,
+    )
+    if completed.returncode:
+        raise RuntimeRoutingError(
+            "III_RUNTIME_CONTAINER_LOOKUP_FAILED",
+            f"{selection.describe()}, so this command acts on this checkout's SIM "
+            "devcontainer, but Docker could not be asked for it: "
+            + (completed.stderr.strip() or "docker ps failed."),
+        )
+    containers = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if len(containers) != 1:
+        raise RuntimeRoutingError(
+            "III_RUNTIME_CONTAINER_UNAVAILABLE",
+            f"{selection.describe()}, so this command acts on this checkout's SIM "
+            f"devcontainer, and {len(containers)} running devcontainers are labeled for "
+            f"checkout {checkout} (expected one). Start the SIM devcontainer, or store "
+            "the aircraft's host with 'iii host set <host>' (or pass --host <host>).",
+        )
+    return containers[0]
 
 
 def prepare_route(
@@ -1018,59 +1023,80 @@ def prepare_route(
         return None
     install_root, metadata = install
     install_profile = str(metadata["profile"])
-    target = _selected_target(args, environment, install_profile=install_profile)
+    allowed = ALLOWED_PROFILES[install_profile]
+    selection = getattr(args, "_iii_host_selection", None)
+    if selection is None:
+        try:
+            selection = stored_host.select(getattr(args, "runtime_host", None), environment)
+        except stored_host.StoredHostError as exc:
+            raise RuntimeRoutingError("III_HOST_INVALID", str(exc)) from exc
     timeouts = RouteTimeouts.from_environment(environment)
     checkout = metadata["checkout"].get("checkout", "")
     expected_hash = metadata["checkout"]["content_sha256"][CLI_TREE_RELATIVE]
-    if target == "sim":
-        completed = _run(
-            [
-                "docker",
-                "ps",
-                "--filter",
-                f"label=devcontainer.local_folder={checkout}",
-                "--format",
-                "{{.ID}}",
-            ],
-            capture_output=True,
-        )
-        if completed.returncode:
+    if selection.host is None:
+        if "sim" not in allowed:
             raise RuntimeRoutingError(
-                "III_RUNTIME_CONTAINER_LOOKUP_FAILED",
-                completed.stderr.strip()
-                or "could not query Docker for the checkout devcontainer.",
+                "III_HOST_NOT_SET",
+                f"{selection.describe()}. Without a host this command acts on this "
+                f"checkout's SIM devcontainer, which a native {install_profile} install "
+                "does not control. Store the aircraft's host with 'iii host set <host>' "
+                "(or pass --host <host>); 'iii host show' shows what is stored.",
             )
-        containers = [
-            line.strip() for line in completed.stdout.splitlines() if line.strip()
-        ]
-        if len(containers) != 1:
-            raise RuntimeRoutingError(
-                "III_RUNTIME_CONTAINER_UNAVAILABLE",
-                f"expected one running devcontainer labeled for checkout {checkout}, found {len(containers)}.",
-            )
-        route, endpoint = "container", containers[0]
-        user, host = "iii", f"devcontainer:{endpoint}"
+        route, user = "container", "iii"
+        endpoint = _devcontainer(str(checkout), selection)
+        host = f"devcontainer:{endpoint}"
         ssh_host_options: tuple[str, ...] = ()
+        where = f"{host} (this checkout's SIM devcontainer; {selection.describe()})"
     else:
         route = "ssh"
-        user, endpoint = _command_target(environment)
+        user, endpoint = environment.get("III_SSH_USER") or "iii", selection.host
         host = f"{user}@{endpoint}"
+        where = selection.describe()
         try:
             ssh_host_options = tuple(host_resolution.ssh_options(endpoint))
         except host_resolution.HostResolutionError as exc:
-            raise RuntimeRoutingError(exc.code, str(exc)) from exc
-    observed_hash = _verify_identity(
+            raise RuntimeRoutingError(exc.code, f"runtime host {where}: {exc}") from exc
+    observed_hash, provisioned = _verify_identity(
         route=route,
         endpoint=endpoint,
         user=user,
         expected=expected_hash,
+        where=where,
         timeouts=timeouts,
         ssh_host_options=ssh_host_options,
     )
+    if route == "container":
+        profile = "sim"
+    elif provisioned is None:
+        raise RuntimeRoutingError(
+            "III_HOST_NOT_PROVISIONED",
+            f"the runtime host {where} has no provisioned profile ({RUNTIME_ENV} on it "
+            "names no III_SYSTEM_PROFILE). Provision it with 'iii host provision --host "
+            f"{endpoint} --profile real|opti_track|hil'.",
+        )
+    elif provisioned not in PROVISIONED_PROFILES:
+        raise RuntimeRoutingError(
+            "III_HOST_PROFILE_INVALID",
+            f"the runtime host {where} is provisioned with the unknown profile "
+            f"{provisioned!r} ({RUNTIME_ENV}); provision it again with 'iii host provision "
+            f"--host {endpoint} --profile real|opti_track|hil'.",
+        )
+    else:
+        profile = provisioned
+    if profile not in allowed:
+        raise RuntimeRoutingError(
+            "III_RUNTIME_PROFILE_NOT_ALLOWED",
+            f"the runtime host {where} is provisioned as {profile}, which a native "
+            f"{install_profile} install does not control (it controls "
+            f"{' and '.join(sorted(allowed))}). Select another host with --host or "
+            "'iii host set', or install this computer's CLI with the matching profile "
+            "(python3 scripts/install_gc.py --profile "
+            f"{'deploy' if profile in ALLOWED_PROFILES['deploy'] else 'dev'}).",
+        )
     return RuntimeRoute(
         install_root=install_root,
         install_profile=install_profile,
-        target=target,
+        profile=profile,
         route=route,
         endpoint=endpoint,
         target_host=host,
@@ -1080,23 +1106,43 @@ def prepare_route(
         observed_cli_hash=observed_hash,
         timeouts=timeouts,
         ssh_host_options=ssh_host_options,
+        selection=selection,
     )
 
 
-def rejection(command_path: Sequence[str], error: RuntimeRoutingError) -> CommandResult:
+def rejection(
+    command_path: Sequence[str],
+    error: RuntimeRoutingError,
+    selection: stored_host.HostSelection | None = None,
+) -> CommandResult:
     command = "iii " + " ".join(command_path)
+    actions: list[NextAction] = []
+    if error.code in {"III_HOST_NOT_SET", "III_HOST_INVALID"} or (
+        selection is not None and selection.source == stored_host.SOURCE_STORED
+    ):
+        actions.append(NextAction(("iii", "host", "show"), "See the host this computer has stored."))
+    if error.code == "III_HOST_NOT_SET":
+        actions.append(
+            NextAction(("iii", "host", "set", "--help"), "Store the aircraft's host for every command.")
+        )
+    actions.append(
+        NextAction(
+            ("iii", *command_path, "--help"),
+            "Review the command and its --host option before retrying.",
+        )
+    )
     return CommandResult(
         command=command,
         outcome=Outcome.REJECTED,
-        summary="The selected III runtime route was refused.",
-        code=error.code,
-        findings=(Finding(error.code, str(error), field="runtime_target"),),
-        next_actions=(
-            NextAction(
-                ("iii", *command_path, "--help"),
-                "Review the target and native install profile before retrying.",
-            ),
+        summary=(
+            "No runtime host is set for this command."
+            if error.code == "III_HOST_NOT_SET"
+            else "The runtime host could not be used for this command."
         ),
+        code=error.code,
+        findings=(Finding(error.code, str(error), field="host"),),
+        next_actions=tuple(actions),
+        target=None if selection is None else selection.host,
     )
 
 

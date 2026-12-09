@@ -186,8 +186,13 @@ def test_host_inspect_without_a_remembered_address_is_refused(monkeypatch):
 
 
 def _native_install(tmp_path: Path) -> dict[str, str]:
+    from iii import stored_host
+
     root = tmp_path / "gc"
     root.mkdir()
+    config = tmp_path / "config"
+    # This computer's stored host is the Pi's .local name (iii host set iii.local).
+    stored_host.write(PI, set_by="test", environment={"XDG_CONFIG_HOME": str(config)})
     (root / "install.json").write_text(json.dumps({
         "schema": "iii.gc-install/v1",
         "profile": "deploy",
@@ -200,7 +205,7 @@ def _native_install(tmp_path: Path) -> dict[str, str]:
     return {
         "III_GC_INSTALL_ROOT": str(root),
         "III_GC_INSTALL_PROFILE": "deploy",
-        "III_RUNTIME_TARGET": "real",
+        "XDG_CONFIG_HOME": str(config),
     }
 
 
@@ -212,7 +217,7 @@ def test_routed_commands_reach_the_last_known_address(monkeypatch, tmp_path):
     def run(command, **_kwargs):
         calls.append(list(command))
         if len(calls) == 1:
-            return subprocess.CompletedProcess(command, 0, json.dumps({"sha256": "a" * 64}), "")
+            return subprocess.CompletedProcess(command, 0, json.dumps({"sha256": "a" * 64, "profile": "real"}), "")
         return subprocess.CompletedProcess(command, 0, '{"code":"III_RUNTIME_STATUS"}', "")
 
     monkeypatch.setattr(runtime_routing.subprocess, "run", run)

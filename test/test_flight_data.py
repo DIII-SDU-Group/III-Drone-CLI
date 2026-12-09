@@ -34,7 +34,7 @@ def _host_notes_pulls(monkeypatch):
 def _args(tmp_path, *, remote=True, **overrides):
     environment = {"III_GC_INSTALL_ROOT": str(tmp_path / "gc")} if remote else {}
     values = dict(latest=False, name=None, since=None, before=None, repull=False, all=False, flown=False,
-                  not_flown=False, dest=str(tmp_path / "mirror"), runtime_host="pi.example", runtime_target=None,
+                  not_flown=False, dest=str(tmp_path / "mirror"), runtime_host="pi.example",
                   _iii_environment=environment, _iii_progress_stream=_Stream())
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -329,9 +329,10 @@ def test_pull_removes_a_px4_log_the_host_renamed(monkeypatch, tmp_path):
 
 
 def test_sim_flights_are_already_here(tmp_path):
-    result = fdc.pull(_args(tmp_path, runtime_target="sim", remote=False))
+    # No --host and no stored host: the SIM devcontainer writes into this checkout.
+    result = fdc.pull(_args(tmp_path, runtime_host=None, remote=False))
     assert result.code == "III_FLIGHT_DATA_ALREADY_HERE"
-    assert not flight_data.remote(_args(tmp_path, runtime_target="sim"))
+    assert not flight_data.remote(_args(tmp_path, runtime_host=None))
     assert flight_data.remote(_args(tmp_path))
 
 

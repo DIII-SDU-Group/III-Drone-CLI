@@ -391,15 +391,12 @@ def _peer_address(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[str
     """The runtime host's IPv4 address for unicast discovery, and a note."""
     if getattr(args, "peer", None):
         return args.peer, f"unicast discovery to {args.peer}"
-    target = getattr(args, "runtime_target", None) or env.get("III_RUNTIME_TARGET")
-    if target == "sim":
-        return None, "SIM: the bridge runs in this devcontainer"
-    from . import host_resolution, runtime_routing
+    host = getattr(args, "runtime_host", None)
+    if not host:
+        # No --host and no stored host: the local runtime, the SIM devcontainer.
+        return None, "SIM (no --host and no stored host): the bridge runs in this devcontainer"
+    from . import host_resolution
 
-    try:
-        _user, host = runtime_routing._command_target(env)
-    except runtime_routing.RuntimeRoutingError as exc:
-        return None, f"multicast discovery only ({exc})"
     try:
         resolved = host_resolution.resolve(host)
     except host_resolution.HostResolutionError:
@@ -689,6 +686,26 @@ def _failure(action: str, exc: VizError) -> CommandResult:
     )
 
 
+def _host_profile(args: argparse.Namespace, env: Mapping[str, str], runner: Runner) -> str:
+    """The runtime host's profile: provisioned on the selected host, else SIM."""
+    from . import runtime_routing
+
+    host = getattr(args, "runtime_host", None)
+    if not host:
+        return "sim"
+    selection = getattr(args, "_iii_host_selection", None)
+    where = selection.describe() if selection is not None and selection.host else host
+    try:
+        return runtime_routing.provisioned_profile(
+            runner(runtime_routing.provisioned_profile_command(host, env), timeout=30), where
+        )
+    except subprocess.TimeoutExpired:
+        raise VizError("III_VIZ_HOST_PROFILE_UNAVAILABLE",
+                       f"the profile provisioned on the runtime host {where} could not be read in 30 s") from None
+    except runtime_routing.RuntimeRoutingError as exc:
+        raise VizError("III_VIZ_HOST_PROFILE_UNAVAILABLE", str(exc)) from None
+
+
 def _ground_setup(action: str, profile_name: str, env: Mapping[str, str]):
     workspace = _workspace(env)
     if workspace is None:
@@ -714,9 +731,8 @@ def open_(args: argparse.Namespace, *, runner: Runner = _run) -> CommandResult:
         peer, discovery_note = _peer_address(args, env)
         ground_log = None
         if any(topic in getattr(module, "GROUND_LAYER_TOPICS", ()) for _, topic in module.rviz_topics(profile.rviz)):
-            target = getattr(args, "runtime_target", None) or env.get("III_RUNTIME_TARGET") or "real"
             ground_log = launch_ground_layers(container, mount, workspace, domain=domain, discovery="SUBNET",
-                                              peer=peer, profile=str(target), runner=runner)
+                                              peer=peer, profile=_host_profile(args, env, runner), runner=runner)
         log = launch_rviz(
             container, container_path(mount, profile.rviz), profile.name, x_env,
             domain=domain, discovery="SUBNET", peer=peer, sim_time=False, runner=runner,

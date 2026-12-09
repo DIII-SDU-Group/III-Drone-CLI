@@ -481,7 +481,7 @@ def _profile_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--profile",
         choices=PROFILES,
-        help="runtime profile (default: the runtime target, else the profile the runtime host runs)",
+        help="runtime profile (default: the profile the runtime host runs, as provisioned on it)",
     )
 
 

@@ -285,8 +285,8 @@ def test_list_still_lists_when_the_status_is_refused(monkeypatch):
 
 
 def test_abbreviated_routing_options_are_not_forwarded_or_shown():
-    from iii.runtime_routing import _strip_runtime_target
+    from iii.runtime_routing import _strip_host
 
-    assert _strip_runtime_target(["--runtime", "opti_track", "--host", "iii.local", "mission", "list"]) == ["mission", "list"]
-    assert _strip_runtime_target(["--runtime-t=hil", "--ho=pi", "system", "status"]) == ["system", "status"]
-    assert _strip_runtime_target(["system", "start", "--confirm"]) == ["system", "start", "--confirm"]
+    assert _strip_host(["--host", "iii.local", "mission", "list"]) == ["mission", "list"]
+    assert _strip_host(["--ho=pi", "system", "status", "--hos", "pi"]) == ["system", "status"]
+    assert _strip_host(["system", "start", "--confirm"]) == ["system", "start", "--confirm"]

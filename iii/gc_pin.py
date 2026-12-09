@@ -25,7 +25,7 @@ import stat
 import tempfile
 from typing import Any, Mapping
 
-from . import host_resolution
+from . import host_resolution, stored_host
 from .result import Finding
 from .runtime_api_client import RuntimeApiClient
 
@@ -196,7 +196,12 @@ def check_live_identity(environment: Mapping[str, str]) -> tuple[Finding, ...]:
     profile = pin.get(PROFILE_KEY)
     if profile not in AIRCRAFT_PROFILES:
         return ()
-    host = environment.get("III_SSH_HOST") or "iii.local"
+    # The stored host (iii host set), else the aircraft's mDNS name.
+    try:
+        stored = stored_host.read(environment)
+    except stored_host.StoredHostError:
+        stored = None
+    host = stored.host if stored is not None else "iii.local"
     port = environment.get("III_RUNTIME_API_PORT") or "8765"
     try:
         identity = _live_identity(host, port)

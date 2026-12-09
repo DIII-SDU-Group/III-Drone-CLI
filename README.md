@@ -6,13 +6,24 @@ enrollment, replay nonces, or qualification gates.
 
 The standalone workspace installer (`scripts/install_gc.py --profile dev` or
 `--profile deploy`) also installs this CLI natively on a Linux x86_64 ground
-computer. Its `~/.local/bin/iii` wrapper selects the installed checkout. Use
-`--runtime-target sim|hil|opti_track|real` for runtime-facing commands on that
-computer; SIM routes into the checkout-labeled devcontainer and the other
-targets route to a configured Pi over SSH after a CLI source-identity check.
-Set `III_SSH_HOST` or source the matching workstation profile before a Pi
-command. Inside the devcontainer or Pi, source the local `setup/` profile and
-run `iii` directly without a remote hop. `iii qgc` operates the host-native
+computer. Its `~/.local/bin/iii` wrapper selects the installed checkout.
+
+## The runtime host and its profile
+
+Every command that acts on a runtime host takes it from `--host`, else from
+the host this computer stores (`iii host set <host>`, `iii host show`,
+`iii host clear`; `iii host provision` stores the host it provisions, in
+`~/.config/iii/host.json`). With neither, runtime commands (system, mission,
+config, flight-data, viz, payload, overview, api) act on the local runtime,
+the checkout-labeled SIM devcontainer, and Pi-only commands (deploy, px4,
+opti-track, host inspect/provision/clock sync) refuse. Runtime commands to a
+Pi go over SSH after a CLI source-identity check that also reads the profile
+provisioned on the Pi (`III_SYSTEM_PROFILE` in its `/etc/iii/runtime.env`);
+the Pi then sources that profile's setup. No command selects the profile:
+`iii host provision --profile` chooses it once. Refusals and failures say
+which host was used and whether it came from `--host` or the stored host.
+Inside the devcontainer or Pi, source the local `setup/` profile and run `iii`
+directly without a remote hop. `iii qgc` operates the host-native
 pinned QGroundControl service; `iii api` controls the selected runtime API
 service, and `iii flight-data` shows the flights the selected runtime
 records (rosbag, III logs and PX4 logs per flight) and pulls them here.
@@ -20,10 +31,10 @@ records (rosbag, III logs and PX4 logs per flight) and pulls them here.
 ## Direct aircraft loop
 
 ```bash
-iii host provision --host iii.local
-iii deploy dev --host iii.local --build --restart
-iii host inspect --host iii.local
-iii px4 inspect --host iii.local
+iii host provision --host iii.local --profile real   # also stores iii.local
+iii deploy dev --build --restart
+iii host inspect
+iii px4 inspect
 ```
 
 When a `.local` host such as `iii.local` does not resolve (mDNS can be slow
@@ -34,7 +45,8 @@ remembered address they are refused with `III_HOST_UNRESOLVED`; pass the Pi's
 IPv4 address with `--host`. See the workspace's
 `docs/ground-computer-installation.md`.
 
-`iii.local` stays the default `--host`. On the workstation USB Ethernet cable
+There is no built-in default host: store one (`iii host set iii.local`, or a
+`10.42.0.15` address) or pass `--host`. On the workstation USB Ethernet cable
 the Pi also publishes `iii-wired.local` (that link only, address `10.42.0.15`);
 `--host iii-wired.local` makes a command take the cable while the Pi is also
 on Wi-Fi. See the workspace's `docs/host-provisioning.md`.
@@ -105,7 +117,7 @@ that local cache: no SSH, rsync, Pi contact, restart or vehicle gate, and it
 needs no environment profile. `--parallel-workers N` is passed to the script
 (default `III_CROSS_PARALLEL_WORKERS` or 2). The result names the packages
 rebuilt and up to date and the time taken, and its `Next:` is
-`iii deploy dev --host iii.local --build`, whose cross-build then finds the
+`iii deploy dev --build`, whose cross-build then finds the
 packages up to date and only synchronizes. A failure lists each failed
 package with its colcon log and the cross-build log:
 
@@ -118,7 +130,7 @@ Install tree: /home/ffn/Workspace/III-Drone-ros2-ws/.cache/iii/arm64-cross/insta
 Log: /home/ffn/.local/state/iii/developer-deployments/logs/command-….log
 
 Next:
-  iii deploy dev --host iii.local --build (changes the system)
+  iii deploy dev --build (changes the system)
       Synchronize this build to the Pi (give another Pi with --host); its cross-build finds the packages up to date and only the sync runs.
 
 Result: OK — iii deploy build
@@ -138,9 +150,9 @@ A PX4 log of a pilot-only flight (flown while III was not booted) belongs to
 no flight and is pulled only by name:
 
 ```bash
-iii --runtime-target real --host iii.local flight-data px4-logs
-iii --runtime-target real --host iii.local flight-data pull --px4-log latest-flown
-iii --runtime-target real --host iii.local flight-data pull --px4-log 12 --px4-log 2026-12-04T14:06:04Z
+iii flight-data px4-logs
+iii flight-data pull --px4-log latest-flown
+iii flight-data pull --px4-log 12 --px4-log 2026-12-04T14:06:04Z
 ```
 
 `px4-logs` lists PX4's logs (id, close time, size, the flight each ends in or
@@ -160,7 +172,7 @@ is refused and names `iii system boot` and `iii system start`.
 
 `iii config status|diff|get|history|snapshot list|snapshot pull` read a
 profile's parameters on the runtime host through its Runtime API (`--host`,
-`--runtime-target`, else the local API) and write nothing there; `snapshot
+else the stored host, else the local API) and write nothing there; `snapshot
 pull` creates new files under `config-snapshots/<profile>/` and never replaces
 one. `iii config adopt` goes the other way from `iii config sync`: it takes
 values from the Pi's live set, a snapshot on it or a pulled file into this
@@ -289,10 +301,11 @@ exactly, checks again and calls `/payload/charger_gripper/bench_open` once.
 The workspace's `docs/ground-control-and-operator-tools.md` has the procedure
 and `docs/charger-gripper-safety.md` the rules.
 
-`iii host clock sync --profile real|opti_track --host <pi> --confirm` runs on
-the ground computer (ground control calls it for an aircraft whose clock is
-unsettled). It refuses unless the runtime API shows the aircraft disarmed and
-landed, steps a Pi that follows a time source, otherwise adds this ground
+`iii host clock sync [--host <pi>] --confirm` runs on the ground computer
+(ground control calls it for an aircraft whose clock is unsettled). It reads
+the aircraft's profile from its runtime API (the provisioned one) and acts only
+on `real` and `opti_track`. It refuses unless the runtime API shows the aircraft
+disarmed and landed, steps a Pi that follows a time source, otherwise adds this ground
 computer as a runtime-only chrony source on the Pi (its chrony must `allow` the
 Pi), and exits 0 only once chrony reports `Leap status: Normal` within 0.1 s,
 in at most 40 s.

@@ -13,7 +13,8 @@ from typing import Mapping, Sequence, TextIO
 
 import argcomplete
 
-from . import runtime_routing
+from . import runtime_routing, stored_host
+from .result import CommandResult, Finding, Outcome
 from .runner import (
     ParserSignal,
     ResultArgumentParser,
@@ -128,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     host = import_module("iii.host")
     parser_host = subparsers.add_parser(
-        "host", help="Commands for provisioning and maintaining III hosts"
+        "host", help="Store this computer's runtime host (set, show, clear); provision and maintain III hosts"
     )
     host.initialize(parser_host)
 
@@ -171,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     import_module("iii.payload").initialize(parser_payload)
 
-    runtime_routing.add_target_arguments(parser)
+    runtime_routing.add_host_arguments(parser)
     inventory_parser(parser)
     return parser
 
@@ -263,28 +264,57 @@ def main(
         return render(result, output=options.output, stdout=out, stderr=err)
 
     # The parser's command spec is authoritative.  A root option with a value
-    # (for example ``--runtime-target sim``) can precede the command, where
-    # the lightweight help-path scanner cannot identify its subparser.
+    # (for example ``--host iii.local``) can precede the command, where the
+    # lightweight help-path scanner cannot identify its subparser.
     path = spec.path
 
+    # The host: --host, else this computer's stored host (iii host set), else
+    # none (the local runtime; commands that need a Pi refuse).
     runtime_host = getattr(args, "runtime_host", None)
-    if runtime_host is not None:
-        if not (
-            runtime_routing.is_runtime_path(path)
-            or tuple(path[:2]) in runtime_routing.LOCAL_RUNTIME_PATHS
-        ):
-            result = parser_result(
-                argv=parser_argv,
-                help_text=selected_parser.format_help(),
-                error="--host selects a runtime only for system, api, config, flight-data, viz and payload commands.",
-                path=path,
+    runtime_command = (
+        runtime_routing.is_runtime_path(path)
+        or tuple(path[:2]) in runtime_routing.LOCAL_RUNTIME_PATHS
+    )
+    host_command = bool(getattr(args, "_iii_needs_host", False))
+    selection: stored_host.HostSelection | None = None
+    if runtime_host is not None and not (runtime_command or host_command):
+        result = parser_result(
+            argv=parser_argv,
+            help_text=selected_parser.format_help(),
+            error=f"iii {' '.join(path)} does not act on a runtime host and takes no --host.",
+            path=path,
+        )
+        return render(result, output=options.output, stdout=out, stderr=err)
+    if runtime_command or host_command:
+        explicit = getattr(args, "host", None) if host_command else None
+        try:
+            selection = stored_host.select(explicit or runtime_host, env)
+        except stored_host.StoredHostError as exc:
+            if explicit or runtime_host:
+                result = parser_result(
+                    argv=parser_argv,
+                    help_text=selected_parser.format_help(),
+                    error=f"--host: {exc}",
+                    path=path,
+                )
+                return render(result, output=options.output, stdout=out, stderr=err)
+            result = runtime_routing.rejection(
+                path, runtime_routing.RuntimeRoutingError("III_HOST_INVALID", str(exc))
             )
             return render(result, output=options.output, stdout=out, stderr=err)
-        try:
-            env = runtime_routing.with_runtime_host(env, runtime_host)
-        except runtime_routing.RuntimeRoutingError as exc:
-            result = runtime_routing.rejection(path, exc)
-            return render(result, output=options.output, stdout=out, stderr=err)
+        setattr(args, "_iii_host_selection", selection)
+        if host_command:
+            if selection.host is None and getattr(args, "_iii_needs_host") == "required":
+                result = stored_host.not_set_result(path, selection)
+                return render(result, output=options.output, stdout=out, stderr=err)
+            args.host = selection.host
+        elif selection.host is not None:
+            args.runtime_host = selection.host
+            try:
+                env = runtime_routing.with_runtime_host(env, selection.host)
+            except runtime_routing.RuntimeRoutingError as exc:
+                result = runtime_routing.rejection(path, exc, selection)
+                return render(result, output=options.output, stdout=out, stderr=err)
 
     if (
         path == ("api", "logs")
@@ -308,20 +338,18 @@ def main(
             return render(refusal, output=options.output, stdout=out, stderr=err)
         parser_argv = payload.forwarded_argv(path, args, parser_argv)
 
-    if tuple(path) == ("config", "sync") and getattr(args, "runtime_target", None) is None:
-        # --profile names the runtime whose living parameters are synchronized.
-        args.runtime_target = getattr(args, "profile", None)
     try:
         route = runtime_routing.prepare_route(path, args, env)
     except runtime_routing.RuntimeRoutingError as exc:
-        result = runtime_routing.rejection(path, exc)
+        result = _with_host_source(runtime_routing.rejection(path, exc, selection), selection)
         return render(result, output=options.output, stdout=out, stderr=err)
 
     invoke_environment = env
     if route is not None:
         args.target = route.target_host
         if getattr(args, "profile", None) is None:
-            args.profile = route.target
+            # The profile provisioned on the runtime host (sim in the devcontainer).
+            args.profile = route.profile
 
         live = options.output == "human" and live_output_command(tuple(path), args)
         interactive = tuple(path) == ("system", "attach") or live
@@ -402,8 +430,39 @@ def main(
         error_stream=err,
         live_output=options.output == "human" and live_output_command(tuple(spec.path), args),
     )
+    result = _with_host_source(result, selection)
     return render(
         result, output=options.output, stdout=out, stderr=err, diagnostics=diagnostics
+    )
+
+
+def _with_host_source(
+    result: CommandResult, selection: stored_host.HostSelection | None
+) -> CommandResult:
+    """Say which host a command that did not succeed used, and where it came from."""
+
+    if selection is None or result.outcome is Outcome.SUCCESS:
+        return result
+    if result.code == stored_host.HOST_NOT_SET:
+        return result  # its own message says that no host is set
+    if any(finding.code == stored_host.HOST_SOURCE for finding in result.findings):
+        return result
+    if selection.host is None:
+        message = (
+            "No host was used: no --host was given and this computer stores none "
+            "('iii host set <host>' stores one)."
+        )
+    elif selection.source == stored_host.SOURCE_STORED:
+        message = (
+            f"Host {selection.host} is this computer's stored host "
+            f"({stored_host.shown_path(selection.file) if selection.file else 'iii host show'}); "
+            "--host overrides it for one command, 'iii host set' changes it."
+        )
+    else:
+        message = f"Host {selection.host} came from --host."
+    return replace(
+        result,
+        findings=(*result.findings, Finding(stored_host.HOST_SOURCE, message, severity="info")),
     )
 
 

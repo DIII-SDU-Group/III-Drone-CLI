@@ -34,8 +34,8 @@ def test_start_stop_status_route_to_the_runtime_host_open_and_play_stay_here():
     for action in ("open", "play"):
         assert not runtime_routing.is_runtime_path(("viz", action))
         assert ("viz", action) in runtime_routing.LOCAL_RUNTIME_PATHS
-    args = build_parser().parse_args(["--runtime-target", "real", "viz", "start", "perception"])
-    assert args.viz_profile == "perception" and args.runtime_target == "real"
+    args = build_parser().parse_args(["--host", "iii.local", "viz", "start", "perception"])
+    assert args.viz_profile == "perception" and args.runtime_host == "iii.local"
     assert not args._iii_command_spec.mutating  # no confirmation prompt
     args = build_parser().parse_args(["viz", "play", "latest", "--profile", "flight", "--rate", "2"])
     assert (args.flight, args.viz_profile, args.rate) == ("latest", "flight", 2.0)
@@ -156,6 +156,9 @@ class _Runner:
             return subprocess.CompletedProcess(command, 0, ROUTE, "")
         if command[:4] == ["ip", "-o", "-4", "addr"]:
             return subprocess.CompletedProcess(command, 0, ADDRESSES, "")
+        if command[0] == "ssh" and command[-1] == runtime_routing.PROVISIONED_PROFILE_SCRIPT:
+            # The profile provisioned on the runtime host.
+            return subprocess.CompletedProcess(command, 0, "real\n", "")
         if command[:2] == ["systemctl", "is-active"]:
             return subprocess.CompletedProcess(command, 0 if self.ufw == "active" else 3, self.ufw + "\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -169,8 +172,7 @@ class _Runner:
 
 
 def _args(**values):
-    base = {"_iii_environment": {"DISPLAY": ":0", "III_RUNTIME_TARGET": "real", "III_RUNTIME_HOST": "iii.local"},
-            "runtime_target": None, "peer": None}
+    base = {"_iii_environment": {"DISPLAY": ":0"}, "runtime_host": "iii.local", "peer": None}
     base.update(values)
     return argparse.Namespace(**base)
 
@@ -211,12 +213,43 @@ def test_open_perception_starts_the_ground_layers_in_the_visualization_domain(wo
     assert len([c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]]) == 1
 
 
+def test_the_ground_layers_use_the_profile_provisioned_on_the_host(workspace):
+    site = workspace / "deployment/sites/hca/powerline_truth.yaml"
+    site.parent.mkdir(parents=True)
+    site.write_text("format: iii_powerline_truth\n")
+
+    class Hil(_Runner):
+        def __call__(self, command, **kwargs):
+            if command[0] == "ssh" and command[-1] == runtime_routing.PROVISIONED_PROFILE_SCRIPT:
+                self.commands.append(list(command))
+                return subprocess.CompletedProcess(command, 0, self.answer, "")
+            return super().__call__(command, **kwargs)
+
+    runner = Hil()
+    runner.answer = "hil\n"
+    result = viz.open_(_args(viz_profile="perception", peer="192.0.2.10", no_check=True), runner=runner)
+    assert result.outcome is Outcome.SUCCESS, result
+    assert "iii@iii.local" in [c for c in runner.commands if c[0] == "ssh"][0]
+    assert "profile:=hil" in [c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]][0][-1]
+    runner = Hil()
+    runner.answer = ""
+    refused = viz.open_(_args(viz_profile="perception", peer="192.0.2.10", no_check=True), runner=runner)
+    assert refused.code == "III_VIZ_HOST_PROFILE_UNAVAILABLE"
+    assert "iii host provision" in refused.findings[0].message
+    # Without a host the runtime is the SIM devcontainer.
+    runner = _Runner()
+    viz.open_(_args(viz_profile="perception", peer="192.0.2.10", no_check=True, runtime_host=None), runner=runner)
+    assert "profile:=sim" in [c for c in runner.commands if c[:3] == ["docker", "exec", "-d"]][0][-1]
+    assert not [c for c in runner.commands if c[0] == "ssh"]
+
+
 def test_open_with_an_explicit_peer_a_sim_target_and_refusals(workspace):
     runner = _Runner()
     viz.open_(_args(viz_profile="flight", peer="10.0.0.7"), runner=runner)
     assert "ROS_STATIC_PEERS=10.0.0.7" in runner.launch()[-1]
     runner = _Runner()
-    viz.open_(_args(viz_profile="flight", runtime_target="sim"), runner=runner)
+    # No --host and no stored host: SIM, the bridge runs in this devcontainer.
+    viz.open_(_args(viz_profile="flight", runtime_host=None), runner=runner)
     assert "ROS_STATIC_PEERS=''" in runner.launch()[-1]
 
     no_display = viz.open_(_args(viz_profile="flight", _iii_environment={}), runner=_Runner())
@@ -246,8 +279,8 @@ def test_open_passes_this_sessions_x_cookie(workspace, tmp_path):
     cookie = tmp_path / "cookie"
     cookie.write_bytes(b"MIT-MAGIC")
     runner = _Runner()
-    viz.open_(_args(viz_profile="flight", _iii_environment={"DISPLAY": ":1", "XAUTHORITY": str(cookie),
-                                                             "III_RUNTIME_TARGET": "sim"}), runner=runner)
+    viz.open_(_args(viz_profile="flight", runtime_host=None,
+                    _iii_environment={"DISPLAY": ":1", "XAUTHORITY": str(cookie)}), runner=runner)
     copied = workspace / ".cache/iii/viz/Xauthority"
     assert copied.read_bytes() == b"MIT-MAGIC" and (copied.stat().st_mode & 0o777) == 0o600
     assert "XAUTHORITY=/home/iii/ws/.cache/iii/viz/Xauthority" in runner.launch()

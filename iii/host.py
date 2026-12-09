@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import gc, gc_pin, host_resolution, runtime_boot, vehicle_gate
+from . import gc, gc_pin, host_resolution, runtime_boot, stored_host, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -57,6 +57,8 @@ ROS_DOMAIN_INVALID = "III_DEVELOPER_HOST_ROS_DOMAIN_INVALID"
 # III_RUNTIME_API_SYSTEM_ID); the GUI pins it in ~/.config/iii-ground-control.env.
 RUNTIME_ENV_TEMPLATE = "deployment/ansible/roles/runtime_control_plane/templates/runtime.env.j2"
 GC_PIN_RESTART_FAILED = "III_GC_PIN_RESTART_FAILED"
+STORED_HOST_UPDATED = "III_STORED_HOST_UPDATED"
+STORED_HOST_INVALID = "III_STORED_HOST_INVALID"
 
 
 class WifiInputError(ValueError):
@@ -511,7 +513,7 @@ def _direct_result(
 ) -> CommandResult:
     failed = result["returncode"] not in {0, None}
     preview = dry_run and not failed
-    host = target.rsplit("@", 1)[-1] if target else "iii.local"
+    host = target.rsplit("@", 1)[-1] if target else None
     forced = vehicle_gate.forced(gate)
     payload: dict[str, Any] = {"command": dict(result)}
     if gate is not None:
@@ -545,8 +547,11 @@ def _direct_result(
         payload_schema="iii.developer-host-command/v1",
         payload=payload,
         next_actions=(
-            *(runtime_boot.next_actions(boot, host) if not failed else ()),
-            NextAction(("iii", "host", "inspect", "--host", host), "Inspect the developer host."),
+            *(runtime_boot.next_actions(boot, host) if not failed and host else ()),
+            NextAction(
+                ("iii", "host", "inspect", *(("--host", host) if host else ())),
+                "Inspect the developer host.",
+            ),
         ),
     )
 
@@ -697,6 +702,7 @@ def provision(args: argparse.Namespace) -> CommandResult:
         notes = (Finding("III_DEVELOPER_HOST_NETWORK_SWITCH_DEFERRED", switch, severity="info"),)
     if result["returncode"] in {0, None}:
         notes += _follow_gc_pin(args, root, dry_run=dry_run, stream=stream)
+        notes += _store_provisioned_host(args, dry_run=dry_run)
     boot, boot_failed = None, False
     if result["returncode"] == 0 and not dry_run and switch is None:
         # The restarted daemon boots III by itself (auto-boot, never the stack).
@@ -719,6 +725,178 @@ def provision(args: argparse.Namespace) -> CommandResult:
         gate=gate,
         boot=boot,
         boot_failed=boot_failed,
+    )
+
+
+def _store_provisioned_host(args: argparse.Namespace, *, dry_run: bool) -> tuple[Finding, ...]:
+    """Store the host just provisioned as this computer's default host."""
+
+    environment = getattr(args, "_iii_environment", os.environ)
+    try:
+        current = stored_host.read(environment)
+    except stored_host.StoredHostError:
+        current = None
+    if dry_run:
+        if current is not None and current.host == args.host:
+            return ()
+        return (
+            Finding(
+                STORED_HOST_UPDATED,
+                f"Would store {args.host} as this computer's host (now "
+                f"{current.host if current else 'none'}).",
+                severity="info",
+            ),
+        )
+    try:
+        stored, previous = stored_host.write(args.host, set_by="iii host provision", environment=environment)
+    except stored_host.StoredHostError as exc:
+        return (
+            Finding(
+                STORED_HOST_UPDATED,
+                f"{args.host} could not be stored as this computer's host ({exc}); run "
+                f"'iii host set {args.host}'.",
+                severity="warning",
+            ),
+        )
+    if previous is not None and previous.host == stored.host:
+        return ()
+    return (
+        Finding(
+            STORED_HOST_UPDATED,
+            f"Stored {stored.host} as this computer's host (was "
+            f"{previous.host if previous else 'none'}); commands without --host now act on it.",
+            severity="info",
+        ),
+    )
+
+
+def _selection_message() -> str:
+    return (
+        "Commands without --host act on this host; --host overrides it for one command. "
+        "Its profile is the one provisioned on it (iii host provision --profile)."
+    )
+
+
+def set_host(args: argparse.Namespace) -> CommandResult:
+    environment = getattr(args, "_iii_environment", os.environ)
+    try:
+        stored, previous = stored_host.write(args.host, set_by="iii host set", environment=environment)
+    except stored_host.StoredHostError as exc:
+        return CommandResult(
+            command="iii host set",
+            outcome=Outcome.USAGE_ERROR if "is not a hostname" in str(exc) else Outcome.FAILED,
+            summary="The host was not stored.",
+            code=STORED_HOST_INVALID,
+            findings=(Finding(STORED_HOST_INVALID, str(exc), field="host"),),
+            next_actions=(NextAction(("iii", "host", "set", "--help"), "Review the host argument."),),
+        )
+    change = (
+        "unchanged" if previous is not None and previous.host == stored.host
+        else f"was {previous.host}" if previous is not None else "none was stored"
+    )
+    return CommandResult(
+        command="iii host set",
+        outcome=Outcome.SUCCESS,
+        summary=f"This computer's host is now {stored.host} ({change}).",
+        code=STORED_HOST_UPDATED,
+        target=stored.host,
+        payload_schema=stored_host.SCHEMA,
+        payload={
+            **stored.as_dict(),
+            "previous": None if previous is None else previous.host,
+            "display": f"Stored in {stored.file}. {_selection_message()}",
+        },
+        next_actions=(NextAction(("iii", "host", "inspect"), f"Check that {stored.host} answers."),),
+    )
+
+
+def show_host(args: argparse.Namespace) -> CommandResult:
+    environment = getattr(args, "_iii_environment", os.environ)
+    try:
+        stored = stored_host.read(environment)
+    except stored_host.StoredHostError as exc:
+        return CommandResult(
+            command="iii host show",
+            outcome=Outcome.FAILED,
+            summary="The stored host cannot be read.",
+            code=STORED_HOST_INVALID,
+            findings=(Finding(STORED_HOST_INVALID, str(exc), field="host"),),
+            next_actions=(
+                NextAction(("iii", "host", "set", "--help"), "Store a host again."),
+                NextAction(("iii", "host", "clear"), "Remove the stored host file."),
+            ),
+        )
+    if stored is None:
+        file = stored_host.path(environment)
+        return CommandResult(
+            command="iii host show",
+            outcome=Outcome.SUCCESS,
+            summary="No host is stored on this computer.",
+            code="III_STORED_HOST_NONE",
+            payload_schema=stored_host.SCHEMA,
+            payload={
+                "host": None,
+                "file": str(file),
+                "display": (
+                    "Without --host, runtime commands (system, mission, config, flight-data, "
+                    "viz, ...) act on the local runtime, this checkout's SIM devcontainer (a "
+                    "deploy install refuses them), and commands that need a Pi (deploy, px4, "
+                    "host inspect, ...) refuse. 'iii host set <host>' stores one in "
+                    f"{file}; 'iii host provision' stores the host it provisions."
+                ),
+            },
+            next_actions=(NextAction(("iii", "host", "set", "--help"), "Store the aircraft's host."),),
+        )
+    return CommandResult(
+        command="iii host show",
+        outcome=Outcome.SUCCESS,
+        summary=f"This computer's host is {stored.host}.",
+        code="III_STORED_HOST",
+        target=stored.host,
+        payload_schema=stored_host.SCHEMA,
+        payload={
+            **stored.as_dict(),
+            "display": (
+                f"Set by {stored.set_by} at {stored.set_at or 'an unknown time'}; stored in "
+                f"{stored.file}. {_selection_message()}"
+            ),
+        },
+        next_actions=(NextAction(("iii", "host", "inspect"), f"Check that {stored.host} answers."),),
+    )
+
+
+def clear_host(args: argparse.Namespace) -> CommandResult:
+    environment = getattr(args, "_iii_environment", os.environ)
+    try:
+        previous = stored_host.clear(environment)
+    except stored_host.StoredHostError as exc:
+        return CommandResult(
+            command="iii host clear",
+            outcome=Outcome.FAILED,
+            summary="The stored host was not removed.",
+            code=STORED_HOST_INVALID,
+            findings=(Finding(STORED_HOST_INVALID, str(exc)),),
+            terminal_reason="The stored host file could not be removed.",
+        )
+    return CommandResult(
+        command="iii host clear",
+        outcome=Outcome.SUCCESS,
+        summary=(
+            f"Cleared this computer's host (was {previous.host})."
+            if previous is not None
+            else "No host was stored; nothing changed."
+        ),
+        code="III_STORED_HOST_CLEARED",
+        payload_schema=stored_host.SCHEMA,
+        payload={
+            "previous": None if previous is None else previous.host,
+            "display": (
+                "Without --host, runtime commands now act on the local runtime, this checkout's "
+                "SIM devcontainer (a deploy install refuses them), and commands that need a Pi "
+                "refuse."
+            ),
+        },
+        terminal_reason="No host is stored on this computer.",
     )
 
 
@@ -878,23 +1056,39 @@ def image_write(args: argparse.Namespace) -> CommandResult:
     )
 
 
-_HOST_HELP = (
-    "the Pi's name or address (default: %(default)s; "
-    f"{host_resolution.WIRED_HOST} names it on the workstation USB Ethernet cable only)"
-)
-
-
 def initialize(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="host_command")
+    set_parser = subparsers.add_parser(
+        "set",
+        help="store this computer's default host for every command that acts on a runtime host",
+        description=(
+            "Store the host (the Pi's hostname or IPv4 address) that every command acting on a "
+            "runtime host uses when it is given no --host: system, mission, config, flight-data, "
+            "viz, payload, overview, api, deploy, px4, opti-track and host inspect/provision/"
+            "clock. --host still overrides it for one command. The host's profile is never "
+            "stored: it is the profile provisioned on the host (iii host provision --profile). "
+            "The host is stored in $XDG_CONFIG_HOME/iii/host.json (~/.config/iii/host.json) "
+            "and changes only through iii host set, iii host clear and iii host provision."
+        ),
+    )
+    set_parser.add_argument("host", help="the Pi's hostname or IPv4 address, e.g. 10.42.0.15 or iii.local")
+    set_parser.set_defaults(func=set_host, _iii_mutating=False)
+    show_parser = subparsers.add_parser("show", help="show this computer's stored host")
+    show_parser.set_defaults(func=show_host, _iii_mutating=False)
+    clear_parser = subparsers.add_parser(
+        "clear",
+        help="remove the stored host: runtime commands then act on the local SIM devcontainer",
+    )
+    clear_parser.set_defaults(func=clear_host, _iii_mutating=False)
     inspect_parser = subparsers.add_parser("inspect", help="inspect the Pi over ordinary SSH")
-    inspect_parser.add_argument("--host", default=host_resolution.DEFAULT_HOST, help=_HOST_HELP)
+    stored_host.add_host_option(inspect_parser)
     inspect_parser.add_argument("--user", default="iii")
     inspect_parser.set_defaults(func=inspect, _iii_mutating=False)
 
     provision_parser = subparsers.add_parser(
         "provision", help="run the writable developer-host Ansible playbook"
     )
-    provision_parser.add_argument("--host", default=host_resolution.DEFAULT_HOST, help=_HOST_HELP)
+    stored_host.add_host_option(provision_parser)
     provision_parser.add_argument("--user", default="iii")
     provision_parser.add_argument("--profile", choices=("real", "opti_track", "hil"), default="real")
     provision_parser.add_argument(

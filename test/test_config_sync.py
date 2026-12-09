@@ -585,7 +585,10 @@ def test_ground_computer_sends_its_tracked_default_to_the_pi(monkeypatch, tmp_pa
     def run(command, **kwargs):
         calls.append((list(command), kwargs))
         if len(calls) == 1:
-            return subprocess.CompletedProcess(command, 0, json.dumps({"sha256": expected_hash}), "")
+            # The Pi is provisioned real; --profile names opti_track's living set.
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps({"sha256": expected_hash, "profile": "real"}), ""
+            )
         if "--dry-run" in command[-1]:
             body = {"code": "III_OPERATION_PLAN_READY", "payload": {"plan": {"preflight": preview}}}
         else:
@@ -611,6 +614,9 @@ def test_ground_computer_sends_its_tracked_default_to_the_pi(monkeypatch, tmp_pa
     assert "--defaults-stdin" in apply_command[-1] and "--confirm" in apply_command[-1]
     assert "--dry-run" not in apply_command[-1]
     assert "--host" not in apply_command[-1]
+    # The Pi runs its provisioned profile's setup; --profile only selects the set.
+    assert "setup/setup_real.bash" in apply_command[-1]
+    assert "--profile opti_track" in apply_command[-1]
     assert BATTERY in stderr.getvalue()
     result = json.loads(stdout.getvalue())
     assert result["payload"]["runtime_result"]["code"] == "III_CONFIG_SYNC_APPLIED"

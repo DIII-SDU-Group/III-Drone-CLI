@@ -22,7 +22,6 @@ PI_ADDRESS = "192.168.10.57"
 # The exact invocation of src/III-Drone-GC/iii_drone_gc/clock_sync.py.
 GC_ARGV = [
     "host", "clock", "sync",
-    "--profile", "opti_track",
     "--host", "iii.local",
     "--confirm", "--non-interactive", "--json",
 ]
@@ -249,11 +248,42 @@ def test_an_unreadable_runtime_fails_closed(monkeypatch, tmp_path, clock):
     assert aircraft.remote == []
 
 
-def test_a_runtime_with_another_profile_is_refused(monkeypatch, tmp_path, clock):
+@pytest.mark.parametrize("profile", ["hil", "sim", None])
+def test_a_host_not_provisioned_as_an_aircraft_is_refused(monkeypatch, tmp_path, clock, profile):
     aircraft = FakeAircraft(clock, samples=[tracking(offset=5.0)])
-    status, result = _sync(monkeypatch, tmp_path, aircraft, FakeRuntime(profile="real"))
+    status, result = _sync(monkeypatch, tmp_path, aircraft, FakeRuntime(profile=profile))
     assert status == 20
-    assert result["code"] == "III_CLOCK_SYNC_PROFILE_MISMATCH"
+    assert result["code"] == "III_CLOCK_SYNC_NOT_AN_AIRCRAFT_PROFILE"
+    assert aircraft.remote == []
+
+
+def test_the_profile_is_the_one_provisioned_on_the_pi(monkeypatch, tmp_path, clock):
+    aircraft = FakeAircraft(clock, samples=[tracking()])
+    status, result = _sync(monkeypatch, tmp_path, aircraft, FakeRuntime(profile="real"))
+    assert status == 0, result
+    assert result["context"]["profile"] == "real"
+    assert result["payload"]["profile"] == "real"
+
+
+def test_the_stored_host_is_used_without_host(monkeypatch, tmp_path, clock):
+    from iii import stored_host
+
+    stored_host.write("iii.local", set_by="test", environment={"HOME": str(tmp_path)})
+    aircraft = FakeAircraft(clock, samples=[tracking()])
+    runtime = FakeRuntime()
+    argv = ["host", "clock", "sync", "--confirm", "--non-interactive", "--json"]
+    status, result = _sync(monkeypatch, tmp_path, aircraft, runtime, argv=argv)
+    assert status == 0, result
+    assert result["payload"]["host"] == "iii.local"
+    assert result["context"]["target"] == "iii@iii.local"
+
+
+def test_without_a_host_the_command_refuses(monkeypatch, tmp_path, clock):
+    aircraft = FakeAircraft(clock, samples=[tracking()])
+    argv = ["host", "clock", "sync", "--confirm", "--non-interactive", "--json"]
+    status, result = _sync(monkeypatch, tmp_path, aircraft, FakeRuntime(), argv=argv)
+    assert status == 20
+    assert result["code"] == "III_HOST_NOT_SET"
     assert aircraft.remote == []
 
 
@@ -330,26 +360,25 @@ def test_an_unreachable_pi_fails_without_changes(monkeypatch, tmp_path, clock):
 def test_confirmation_is_required_and_a_preview_contacts_nothing(monkeypatch, tmp_path, clock):
     aircraft = FakeAircraft(clock, samples=[tracking(offset=5.0)])
     runtime = FakeRuntime()
-    argv = ["host", "clock", "sync", "--profile", "real", "--non-interactive", "--json"]
+    argv = ["host", "clock", "sync", "--host", "iii.local", "--non-interactive", "--json"]
     status, result = _sync(monkeypatch, tmp_path, aircraft, runtime, argv=argv)
     assert status == 20
     assert result["code"] == "III_REQUIRED_INPUT"
     status, result = _sync(
         monkeypatch, tmp_path, aircraft, runtime,
-        argv=["host", "clock", "sync", "--profile", "real", "--dry-run", "--json"],
+        argv=["host", "clock", "sync", "--host", "iii.local", "--dry-run", "--json"],
     )
     assert status == 0
     assert result["code"] == "III_OPERATION_PLAN_READY"
-    assert result["payload"]["plan"]["preflight"]["profile"] == "real"
+    assert result["payload"]["plan"]["preflight"]["host"] == "iii.local"
     assert aircraft.remote == [] and aircraft.local == [] and runtime.base_urls == []
 
 
 @pytest.mark.parametrize(
     "argv",
     [
-        ["host", "clock", "sync", "--host", "iii.local", "--confirm", "--json"],
-        ["host", "clock", "sync", "--profile", "hil", "--confirm", "--json"],
-        ["host", "clock", "sync", "--profile", "real", "--host", "bad host", "--confirm", "--json"],
+        ["host", "clock", "sync", "--profile", "real", "--host", "iii.local", "--confirm", "--json"],
+        ["host", "clock", "sync", "--host", "bad host", "--confirm", "--json"],
     ],
 )
 def test_usage_errors_exit_64(monkeypatch, tmp_path, clock, argv):

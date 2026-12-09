@@ -758,7 +758,7 @@ def initialize(config_commands: argparse._SubParsersAction) -> None:
         ),
     )
     parser.add_argument("--profile", choices=PROFILES,
-                        help="runtime profile (default: the runtime target, else what the Pi runs)")
+                        help="runtime profile (default: the profile the runtime host runs, as provisioned on it)")
     parser.add_argument("--from", dest="source", default="live", metavar="live|snapshot:<id>|file:<path>")
     parser.add_argument("--parameter", action="append", default=[], metavar="GLOB",
                         help="adopt only matching parameters (repeatable; * matches across /)")

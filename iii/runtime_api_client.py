@@ -32,7 +32,7 @@ class RuntimeApiClient:
         if endpoint is not None:
             host = "localhost" if endpoint == "local" else endpoint
             if host not in {"localhost", "iii.local"}:
-                raise RuntimeApiError("runtime target endpoint is unsupported")
+                raise RuntimeApiError("runtime endpoint is unsupported")
             port = os.environ.get("III_RUNTIME_API_PORT", "8765")
             base_url = f"http://{host}:{port}"
         else:

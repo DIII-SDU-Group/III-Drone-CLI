@@ -871,7 +871,7 @@ def _unavailable(action: str, args: argparse.Namespace, exc: Exception) -> Comma
     return _result(Outcome.FAILED, "III_FLIGHT_DATA_HOST_UNAVAILABLE",
                    f"The flights on {flight_data.where(args)} could not be read.", action=action, args=args,
                    findings=(Finding("III_FLIGHT_DATA_HOST_UNAVAILABLE", str(exc)),),
-                   next_actions=(NextAction(("iii", "host", "inspect", "--host", flight_data.host(args)),
+                   next_actions=(NextAction(("iii", "host", "inspect", *flight_data.host_arguments(args)),
                                             "Check the host is reachable."),))
 
 
@@ -1330,15 +1330,15 @@ def follow_px4_request(api: RuntimeApiClient, request: dict[str, Any], progress:
 def daemon_px4_state(args: argparse.Namespace, api: RuntimeApiClient) -> tuple[str, datetime | None]:
     """The daemon's runtime profile (its PX4 logs are the only ones it downloads) and its last PX4 log listing.
 
-    From its flight data status; the profile falls back to ``--runtime-target``
-    (or "" when neither is known: the daemon then skips what it cannot serve).
+    From its flight data status, which reports the profile provisioned on the
+    runtime host ("" when it does not: the daemon then skips what it cannot serve).
     """
     try:
         state = api.flight_data_status()
     except (RuntimeApiError, OSError, ValueError):
         state = {}
     state = state if isinstance(state, dict) else {}
-    profile = str(state.get("profile") or flight_data.runtime_target(args) or "")
+    profile = str(state.get("profile") or "")
     return profile, parse_time((state.get("px4_log") or {}).get("last_listed_at"))
 
 
@@ -2067,7 +2067,7 @@ def px4_logs(args: argparse.Namespace, *, clock: Callable[[], float] = time.mono
                        next_actions=(NextAction(("iii", "flight-data", "status"), "See the PX4 link and logs."),))
     request = listing.request or {}
     rows = [row for row in request.get("listed") or [] if isinstance(row, dict)]
-    profile = str(request.get("profile") or flight_data.runtime_target(args) or "")
+    profile = str(request.get("profile") or "")
     root = flight_data.local_root(args) if flight_data.remote(args) else None
     limit = int(getattr(args, "limit", PX4_LOGS_SHOWN) or 0)
     shown_rows = rows[:limit] if limit > 0 else rows

@@ -31,7 +31,7 @@ import tempfile
 from types import ModuleType
 from typing import Any, Mapping, Sequence
 
-from . import host_resolution, runtime_boot, vehicle_gate
+from . import host_resolution, runtime_boot, stored_host, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 COMMAND = "iii deploy missions"
@@ -523,7 +523,7 @@ def initialize(subparsers: Any) -> None:
             "that would change."
         ),
     )
-    parser.add_argument("--host", default="iii.local", help="Pi hostname or IP")
+    stored_host.add_host_option(parser)
     parser.add_argument("--user", default="iii", help="SSH user")
     parser.add_argument(
         "--remote-workspace", default="/home/iii/ws", help="editable workspace on the Pi"

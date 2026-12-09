@@ -1350,8 +1350,8 @@ def _build_result(
             payload=payload,
             next_actions=(
                 NextAction(
-                    ("iii", "deploy", "dev", "--host", "iii.local", "--build"),
-                    "Synchronize this build to the Pi (give another Pi with --host); "
+                    ("iii", "deploy", "dev", "--build"),
+                    "Synchronize this build to the stored host's Pi (give another Pi with --host); "
                     "its cross-build finds the packages up to date and only the sync runs.",
                     mutating=True,
                 ),
