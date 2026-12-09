@@ -102,8 +102,8 @@ class RuntimeApiClient:
         ``list_logs`` only lists PX4's logs (``request['listed']``). The
         daemon's answer as-is: ``{"ok": true, "result": {"request": ...}}`` or
         ``{"ok": false, "code", "error"}`` (refused unless the aircraft is
-        disarmed and landed, and for a download unless III's PX4 arming check
-        runs). ``flight_data_status()['px4_log']['request']`` follows it.
+        disarmed and landed, and for a download unless III's arming authority
+        runs and is registered with PX4). ``flight_data_status()['px4_log']['request']`` follows it.
         """
 
         body: dict[str, Any] = {"flights": list(flights)}

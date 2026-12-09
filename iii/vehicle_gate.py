@@ -330,8 +330,8 @@ def forced(gate: RestartGate | Mapping[str, Any] | None) -> bool:
 def px4_log_download_refusal(host: str, port: str) -> str | None:
     """Why to wait: the system daemon is downloading PX4 logs ('iii flight-data pull').
 
-    A restart would cut that download (and stop III's arming check that holds
-    the aircraft on the ground meanwhile). An older API without flight data,
+    A restart would cut that download (and stop III's arming authority, which
+    holds the aircraft on the ground meanwhile). An older API without flight data,
     or one that does not answer, does not block.
     """
     try:

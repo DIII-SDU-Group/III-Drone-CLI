@@ -375,7 +375,7 @@ def test_status_shows_the_download_and_the_flight():
     assert "3 on PX4 not pulled yet (48.0 MB)" in text
     assert "downloading 2026-12-02_12-01-00Z.ulg" in text and "40%" in text and "20 s left" in text
     assert "download request 7-1: running, 1/3 log(s)" in text
-    assert "Arming:      refused by III's PX4 arming check" in text
+    assert "Arming:      denied by III's arming authority" in text
     assert "PX4 SD card: 28.0 GB free of 31.0 GB; SDLOG_DIRS_MAX 0 (no limit); 12 logs" in text
     assert "Auto stop" not in text
     assert "5.0 GB of 40.0 GB" in text and problems == []
@@ -963,7 +963,7 @@ def test_a_log_the_host_noted_as_pulled_is_not_checksummed_again(monkeypatch, tm
 
 def test_without_iii_booted_the_pull_is_refused_with_how_to_proceed(monkeypatch, tmp_path):
     api = _NamedApi({"ok": False, "code": "PX4_LOG_ARMING_CHECK_NOT_RUNNING",
-                     "error": "III's PX4 arming check has not answered PX4 since the system daemon started"})
+                     "error": "III's arming authority has not reported since the system daemon started"})
     copied, marks, _ = _named_host(monkeypatch, tmp_path, [], api)
 
     result = fdc.pull(_args(tmp_path, px4_log=["latest"]), sleep=lambda s: None)
@@ -971,12 +971,12 @@ def test_without_iii_booted_the_pull_is_refused_with_how_to_proceed(monkeypatch,
     assert result.outcome is Outcome.REJECTED and result.code == "III_FLIGHT_DATA_PX4_DOWNLOAD_NEEDS_III"
     assert copied == [] and marks == []
     assert [action.command for action in result.next_actions][:2] == [("iii", "system", "boot"),
-                                                                    ("iii", "system", "start")]
+                                                                    ("iii", "system", "status")]
     assert result.next_actions[2].command == ("iii", "flight-data", "pull", "--px4-log", "latest")
-    # The same when the arming check answered but did not confirm the lock (after the daemon accepted).
+    # The same when the arming authority runs but did not confirm the hold (after the daemon accepted).
     stopped = {"px4_log": {"state": "idle", "request": {
         "id": "7-2", "state": "failed", "refused": True, "code": "PX4_LOG_ARMING_CHECK_NOT_CONFIRMED",
-        "detail": "III's PX4 arming check did not confirm within 10 s", "files": []}}}
+        "detail": "III's arming authority did not confirm within 10 s", "files": []}}}
     api = _NamedApi({"ok": True, "result": {"request": {"id": "7-2", "state": "queued"}}}, [stopped])
     monkeypatch.setattr(fdc, "_api", lambda args: api)
     result = fdc.pull(_args(tmp_path, px4_log=["latest"]), sleep=lambda s: None)

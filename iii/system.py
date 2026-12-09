@@ -353,6 +353,45 @@ def _print_degraded_entities(degraded: dict | None) -> None:
         print(f"  {key} ({capability}): {entry.get('reason', 'unknown reason')}")
 
 
+def _print_service_states(services: dict) -> None:
+    for key, state in sorted(services.items()):
+        alive = "alive" if state["alive"] else "dead"
+        ready = "ready" if state["ready"] else "waiting"
+        line = f"  {key}: {alive}, {ready} (starts={state['starts']}, exits={state['exits']}"
+        if state.get("restarts"):
+            line += f", automatic restarts={state['restarts']}"
+        print(line + ")")
+        if state.get("next_restart_in_s") is not None and not state["alive"]:
+            print(f"    restarting in {state['next_restart_in_s']:.1f} s")
+        if not state["ready"]:
+            print(f"    {state['reason']}")
+
+
+def _print_arming(arming: dict | None) -> None:
+    """III's arming authority: PX4 registration and the active holds."""
+    if not isinstance(arming, dict):
+        return
+    authority = arming.get("authority")
+    print("\nArming authority:")
+    if not isinstance(authority, dict):
+        print(f"  {arming.get('detail') or 'no status'}")
+        return
+    registered = "registered with PX4" if authority.get("px4_registered") else "NOT registered with PX4"
+    print(f"  {registered} ({authority.get('px4_detail', '')}); status {authority.get('status_age_s')} s old")
+    if arming.get("detail") and not authority.get("px4_registered"):
+        print(f"  {arming['detail']}")
+    holds = authority.get("holds") or []
+    if not holds:
+        print("  holds: none (PX4 may arm as far as III is concerned)")
+        return
+    verdict = "PX4 denies arming" if authority.get("arming_denied") else "not reported to PX4 yet"
+    print(f"  holds ({verdict}):")
+    for hold in holds:
+        told = "" if hold.get("reported_to_px4") else " (not reported to PX4 yet)"
+        print(f"    {hold.get('owner')}: {hold.get('reason')} - expires in {hold.get('expires_in_s')} s "
+              f"unless refreshed{told}")
+
+
 def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     print(f"Booted: {result['booted']}")
     print(f"Profile: {result.get('profile')}")
@@ -362,15 +401,15 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     for key, state in sorted(result["managed_nodes"].items()):
         print(f"  {key}: {state}")
     _print_degraded_entities(result.get("degraded_entities"))
+    services = result.get("services", {})
+    boot = {key: state for key, state in services.items() if state.get("scope") == "boot"}
+    stack = {key: state for key, state in services.items() if state.get("scope") != "boot"}
+    if boot:
+        print("\nBoot entities (run while III is booted; start/stop leave them alone):")
+        _print_service_states(boot)
     print("\nServices:")
-    for key, state in sorted(result.get("services", {}).items()):
-        alive = "alive" if state["alive"] else "dead"
-        ready = "ready" if state["ready"] else "waiting"
-        print(
-            f"  {key}: {alive}, {ready} (starts={state['starts']}, exits={state['exits']})"
-        )
-        if not state["ready"]:
-            print(f"    {state['reason']}")
+    _print_service_states(stack)
+    _print_arming(result.get("arming"))
     from .viz import status_line
 
     visualization = status_line(result.get("visualization"))

@@ -11,8 +11,8 @@ without a takeoff is "not flown": kept, marked, and skipped by ``--latest``.
 PX4's SD card is the store for PX4 logs: at each cut the daemon only lists
 them, and each flight names its log(s) ``on_px4``. ``pull`` first has the
 daemon download the selected flights' logs onto the runtime host (refused
-unless the aircraft is disarmed and landed; III's PX4 arming check refuses
-arming meanwhile), then copies the flights here and ends with a report: the
+unless the aircraft is disarmed and landed; III's arming authority has PX4
+deny arming meanwhile), then copies the flights here and ends with a report: the
 rosbag, the III logs and each PX4 log of every flight, OK or WARN. The daemon
 downloads only into its own profile's flights: the PX4 logs of another
 profile's flights (an OptiTrack session on a Pi now provisioned for ``real``)
@@ -1019,7 +1019,7 @@ def render_status(state: dict[str, Any], now: float) -> tuple[str, list[str], li
         last = px4_log["last_pulled"]
         lines.append(f"             last pulled {last.get('file')} into {last.get('flight_id') or 'no flight'}")
     if px4_log.get("blocking"):
-        lines.append("Arming:      refused by III's PX4 arming check until the PX4 log download ends")
+        lines.append("Arming:      denied by III's arming authority until the PX4 log download ends")
     lines.append(f"PX4 SD card: {sd_card_line(px4_log.get('sd_card'))}")
     if px4_log.get("warning"):
         problems.append(str(px4_log["warning"]))
@@ -1228,8 +1228,8 @@ class Px4Download:
     skipped: dict[str, str] = field(default_factory=dict)
 
 
-# Refusals that need III booted and started: its PX4 arming check holds the
-# aircraft on the ground while a PX4 log downloads.
+# Refusals that need III booted (and PX4 on its DDS agent): III's arming
+# authority holds the aircraft on the ground while a PX4 log downloads.
 ARMING_CHECK_CODES = ("PX4_LOG_ARMING_CHECK_NOT_RUNNING", "PX4_LOG_ARMING_CHECK_NOT_CONFIRMED")
 SELECTION_CODE = "PX4_LOG_SELECTION_FAILED"
 PX4_LOG_TOLERANCE_SECONDS = 60.0
@@ -1979,8 +1979,9 @@ def _refused_pull(args: argparse.Namespace, download: Px4Download) -> CommandRes
                        f"PX4 log download refused: {download.detail}. Nothing was pulled.",
                        action="pull", args=args,
                        findings=(Finding("III_FLIGHT_DATA_PX4_DOWNLOAD_NEEDS_III", download.detail),),
-                       next_actions=(NextAction(("iii", "system", "boot"), "Boot III."),
-                                     NextAction(("iii", "system", "start"), "Start III (its mission executor)."),
+                       next_actions=(NextAction(("iii", "system", "boot"), "Boot III (its arming authority)."),
+                                     NextAction(("iii", "system", "status"),
+                                                "Check that the arming authority is registered with PX4."),
                                      NextAction(("iii", "flight-data", "pull", *_pull_selection(args)),
                                                 "Pull again.")),
                        payload=payload)
@@ -2223,8 +2224,8 @@ def initialize(parser: argparse.ArgumentParser) -> None:
              "flight-data/<profile>/px4-only/<UTC close time>Z.ulg (repeatable): 'latest' (the newest PX4 lists), "
              "'latest-flown' (the newest that holds a flight: walks back, downloading one at a time), a PX4 log id "
              "('iii flight-data px4-logs'), or a UTC time (2026-12-04T14:06:04Z or 2026-12-04_14-06-04Z; the log "
-             "closed nearest it, refused when ambiguous). Alone it pulls only the logs named. Needs III booted and "
-             "started: its PX4 arming check refuses arming while a log downloads")
+             "closed nearest it, refused when ambiguous). Alone it pulls only the logs named. Needs III booted: "
+             "its arming authority has PX4 deny arming while a log downloads")
     pull_parser.add_argument("--px4-log-tolerance", type=float, default=PX4_LOG_TOLERANCE_SECONDS, metavar="SECONDS",
                              help="how far a --px4-log UTC time may be from the log's close time (default: 60)")
     mirror(pull_parser)
