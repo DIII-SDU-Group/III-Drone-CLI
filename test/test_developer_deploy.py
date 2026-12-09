@@ -1498,3 +1498,82 @@ def test_a_deployment_over_ethernet_reports_the_link(monkeypatch, tmp_path):
     link = [f for f in result.findings if f.code == vehicle_gate.GATE_LINK]
     assert link[0].message == "session to the Pi: enx806d97376322 (USB Ethernet adapter, driver ax88179_178a)"
     assert result.to_dict()["payload"]["vehicle_gate"]["link"]["ethernet"] is True
+
+
+# -- the arming hold from the gate until the restart (arming audit D4) -----------------
+
+
+def test_arming_is_held_from_the_gate_until_the_restart(monkeypatch, tmp_path, arming_api):
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    calls = []
+    _allow_run(monkeypatch, calls)
+    held_at_restart = []
+    original = developer_deploy._arming_stage
+
+    def stage(state, name):
+        if name == "restart":
+            held_at_restart.append(state["arming_lease"].owner)
+        original(state, name)
+
+    monkeypatch.setattr(developer_deploy, "_arming_stage", stage)
+
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", restart=True))
+
+    assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
+    first = arming_api.requests[0]
+    assert first["hold"] is True and first["name"] == "deploy_dev" and first["owner"] is None
+    # Renewed before each later stage with the same owner, never released: the
+    # restart ends it with the Runtime API and the authority.
+    assert all(request["hold"] for request in arming_api.requests)
+    assert {request["owner"] for request in arming_api.requests[1:]} == {"runtime_api/cli/deploy_dev/1"}
+    assert any("source sync" in request["reason"] for request in arming_api.requests[1:])
+    assert held_at_restart == ["runtime_api/cli/deploy_dev/1"]
+    receipt = json.loads(Path(result.payload["receipt"]).read_text(encoding="utf-8"))
+    assert "restart" in receipt["arming_hold"]["detail"]
+    # Held: no finding (the receipt says it); a warning only when arming was not held.
+    assert not any(finding.code == "III_ARMING_HOLD" for finding in result.findings)
+
+
+def test_a_deployment_that_fails_before_the_restart_releases_its_hold(monkeypatch, tmp_path, arming_api):
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+
+    def fail_cli_install(command, *, dry_run, **_kwargs):
+        failed = "sudo ln -sfn" in " ".join(command)
+        return {"command": list(command), "returncode": 31 if failed else 0, "stdout": "", "stderr": "",
+                "log": "fake.log", "interrupted": False}
+
+    monkeypatch.setattr(developer_deploy, "_run", fail_cli_install)
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", restart=True))
+
+    assert result.code == "III_DEVELOPER_DEPLOY_FAILED"
+    assert arming_api.requests[-1] == {"hold": False, "owner": "runtime_api/cli/deploy_dev/1"}
+
+
+def test_a_refused_gate_takes_no_hold(monkeypatch, tmp_path, arming_api):
+    from iii import vehicle_gate
+
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    _allow_run(monkeypatch, [])
+    monkeypatch.setattr(vehicle_gate, "evaluate",
+                        lambda *a, **k: vehicle_gate.RestartGate(False, "real", "vehicle is armed"))
+
+    developer_deploy.deploy(_args(workspace, tmp_path / "receipts"))
+
+    assert arming_api.requests == []
+
+
+def test_without_an_arming_authority_the_deployment_proceeds_and_says_so(monkeypatch, tmp_path, arming_api):
+    """D5: nothing holds arming while III is down; never silent."""
+    workspace = _workspace(tmp_path / "workspace")
+    monkeypatch.setattr(developer_deploy, "_workspace", lambda: workspace)
+    _allow_run(monkeypatch, [])
+    arming_api.reachable = False
+
+    result = developer_deploy.deploy(_args(workspace, tmp_path / "receipts", restart=True))
+
+    assert result.code == "III_DEVELOPER_DEPLOY_COMPLETED"
+    finding = next(finding for finding in result.findings if finding.code == "III_ARMING_HOLD")
+    assert finding.severity == "warning" and "nothing holds arming while III is down" in finding.message

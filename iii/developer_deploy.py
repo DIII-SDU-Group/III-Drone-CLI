@@ -22,6 +22,7 @@ from time import monotonic, sleep as _sleep, time_ns
 from typing import Any, Mapping, Sequence
 
 from . import deploy_progress, host_resolution, mission_selection_reset, runtime_boot, vehicle_gate
+from . import arming_lease
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient
 
@@ -632,6 +633,34 @@ def _pi_cli_install_command(remote_workspace: str) -> str:
     )
 
 
+def _arming_stage(state: dict[str, Any], stage: str) -> None:
+    """The arming lease follows the stages: renewed before each, ended by the restart (D4)."""
+
+    lease = state.get("arming_lease")
+    if lease is None:
+        return
+    if stage == "restart":
+        # The restart stops the Runtime API and the arming authority: the
+        # hold ends with them (nothing holds arming while III is down).
+        lease.forget()
+    elif lease.owner is not None:
+        lease.renew(f"iii deploy dev: {stage}")
+    state["arming_hold"] = lease.note()
+
+
+def _take_arming_lease(state: dict[str, Any], api_host: str, progress: Any) -> None:
+    """Hold arming from right after the vehicle gate until the restart (arming audit D4)."""
+
+    lease = arming_lease.for_host(
+        api_host, name="deploy_dev", reason="iii deploy dev: synchronizing the Pi before its restart",
+    ).take()
+    state["arming_lease"] = lease
+    state["arming_hold"] = lease.note()
+    if progress is not None:
+        progress.write(f"[{'done' if lease.held else 'note'}] arming hold: {lease.detail}\n")
+        progress.flush()
+
+
 def _stage_runner(
     *,
     state: dict[str, Any],
@@ -653,6 +682,7 @@ def _stage_runner(
         timeout_seconds: float | None = None,
         monitor_factory: Any = None,
     ) -> dict[str, Any]:
+        _arming_stage(state, stage)
         log_path = logs / f"command-{time_ns()}.log"
         state.update(
             current_stage=stage,
@@ -812,6 +842,11 @@ def deploy(args: argparse.Namespace) -> CommandResult:
             if previous_sigint is not None:
                 signal.signal(signal.SIGINT, previous_sigint)
     finally:
+        # A deploy that ended before its restart releases its arming hold
+        # (the restart itself ends it with the Runtime API).
+        lease = state.get("arming_lease")
+        if lease is not None and lease.owner is not None:
+            lease.release()
         delattr(args, "_iii_deploy_state")
 
 
@@ -1019,6 +1054,10 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
     rejected = gate_rejection("vehicle gate")
     if rejected is not None:
         return rejected
+    if not args.build and not dry_run:
+        # Right after the gate (with --build, after the gate that follows the
+        # cross-build, before the Pi is touched).
+        _take_arming_lease(state, peer or args.host, progress)
     if args.build:
         cross_output = _cross_output_dir(environment, workspace)
         cross_install = cross_output / "install"
@@ -1064,7 +1103,10 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
         rejected = gate_rejection("vehicle gate before synchronization")
         if rejected is not None:
             return rejected
+        if not dry_run:
+            _take_arming_lease(state, peer or args.host, progress)
 
+    _arming_stage(state, "source sync")
     source_log = logs / f"source-sync-{time_ns()}.log"
     state.update(
         current_stage="source sync",
@@ -1704,6 +1746,7 @@ def _result(
         "cross_install": str(cross_install) if cross_install is not None else None,
         "restart": True,
         "vehicle_gate": (state or {}).get("vehicle_gate"),
+        "arming_hold": (state or {}).get("arming_hold"),
         "boot": _boot_dict(results, dry_run),
         "parameter_gate": (state or {}).get("parameter_gate"),
         "interrupted_stage": interrupted_stage,
@@ -1727,8 +1770,12 @@ def _result(
     gate_findings = vehicle_gate.gate_findings(gate)
     boot = None if dry_run else runtime_boot.from_results(results)
     parameter_gate = (state or {}).get("parameter_gate")
+    arming_hold = (state or {}).get("arming_hold")
     gate_findings = (
-        gate_findings + runtime_boot.findings(boot) + _parameter_gate_findings(parameter_gate)
+        gate_findings
+        + arming_lease.findings(arming_hold)
+        + runtime_boot.findings(boot)
+        + _parameter_gate_findings(parameter_gate)
     )
     payload = {
         "receipt": str(receipt_path),

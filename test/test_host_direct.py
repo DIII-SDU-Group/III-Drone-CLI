@@ -988,3 +988,33 @@ def test_host_set_show_and_clear(monkeypatch):
     assert stored_host.read() is None
     # A host command takes no --host of its own.
     assert main(["--host", "x.local", "host", "show", "--json"], stdout=StringIO()) == 64
+
+
+class _Failed:
+    returncode = 2
+    stdout = ""
+    stderr = "unreachable"
+
+
+@pytest.mark.parametrize(("completed", "released"), [(_Completed, False), (_Failed, True)])
+def test_provisioning_holds_arming_from_the_gate_until_its_restart(monkeypatch, tmp_path, arming_api, completed,
+                                                                   released):
+    """D4: held while the playbook converges; its restart ends the hold, a failed run releases it."""
+    _provision_workspace(monkeypatch, tmp_path)
+    held_during_run = []
+
+    def run(command, **_kwargs):
+        held_during_run.append([request["hold"] for request in arming_api.requests])
+        return completed()
+
+    _provision(["--profile", "hil"], monkeypatch, run=run)
+
+    assert held_during_run and held_during_run[0] == [True]
+    assert arming_api.requests[0]["name"] == "host_provision" and arming_api.requests[0]["lease_s"] == 900.0
+    assert (arming_api.requests[-1] == {"hold": False, "owner": "runtime_api/cli/host_provision/1"}) is released
+
+
+def test_a_provisioning_preview_holds_nothing(monkeypatch, tmp_path, arming_api):
+    _provision_workspace(monkeypatch, tmp_path)
+    _provision(["--profile", "opti_track", "--dry-run"], monkeypatch, which=None)
+    assert arming_api.requests == []

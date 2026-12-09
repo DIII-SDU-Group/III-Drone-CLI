@@ -123,11 +123,16 @@ class _Api:
         return {"status": {}, "manifest": {"status": {
             "tuning_runtime_profile": self.server_profile, "tuning_revision": self.revision}}}
 
-    def configuration_sync_hold(self, hold):
+    def arming_hold(self, *, hold, name=None, reason=None, lease_s=None, owner=None):
         if isinstance(self.authority, Exception):
             raise self.authority
         self.holds.append((hold, self.watch.read_bytes() if self.watch else None))
-        return {"authority": self.authority, "held": bool(hold and self.authority)}
+        self.hold_requests = getattr(self, "hold_requests", []) + [
+            {"hold": hold, "name": name, "reason": reason, "lease_s": lease_s, "owner": owner}]
+        held = bool(hold and self.authority)
+        return {"authority": self.authority, "held": held,
+                "owner": "runtime_api/cli/config_sync/1" if held else None,
+                "detail": "held" if held else "III's arming authority has not reported"}
 
     def configuration_sync_defaults(self, body):
         self.bodies.append(body)
@@ -663,7 +668,11 @@ def test_the_file_write_is_held_at_a_running_arming_authority(tmp_path, api):
     assert (hold, release) == (True, False)
     assert at_hold == before and at_release != before
     assert result["payload"]["arming_hold"]["held"] is True
-    assert "arming was held" in result["summary"]
+    assert "arming held at the arming authority" in result["summary"]
+    # One lease of its own, released with its owner.
+    assert api.hold_requests[0]["name"] == "config_sync" and api.hold_requests[0]["lease_s"] == 60.0
+    assert api.hold_requests[1] == {"hold": False, "name": None, "reason": None, "lease_s": None,
+                                    "owner": "runtime_api/cli/config_sync/1"}
 
 
 def test_with_iii_shut_down_the_file_write_proceeds_without_a_hold(tmp_path, api):
@@ -678,9 +687,11 @@ def test_with_iii_shut_down_the_file_write_proceeds_without_a_hold(tmp_path, api
     assert result["payload"]["arming_hold"] == {
         "authority": False,
         "held": False,
-        "detail": "no arming authority runs (III shut down), so no arming hold was needed",
+        "owner": None,
+        "detail": "no arming authority answers (III's arming authority has not reported), so arming is not "
+                  "held; nothing holds arming while III is down",
     }
-    assert "no arming authority runs" in result["summary"]
+    assert "nothing holds arming while III is down" in result["summary"]
 
 
 def test_an_older_runtime_without_the_hold_still_writes_and_says_so(tmp_path, api):
@@ -692,7 +703,7 @@ def test_an_older_runtime_without_the_hold_still_writes_and_says_so(tmp_path, ap
     status, result, _ = _sync(workspace)
 
     assert status == 0, result
-    assert "no sync hold" in result["payload"]["arming_hold"]["detail"]
+    assert "has no arming hold (an older runtime)" in result["payload"]["arming_hold"]["detail"]
 
 
 def test_the_hold_is_released_when_the_file_write_fails(tmp_path, api, monkeypatch):

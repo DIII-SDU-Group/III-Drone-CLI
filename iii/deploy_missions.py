@@ -31,7 +31,7 @@ import tempfile
 from types import ModuleType
 from typing import Any, Mapping, Sequence
 
-from . import host_resolution, runtime_boot, stored_host, vehicle_gate
+from . import arming_lease, host_resolution, runtime_boot, stored_host, vehicle_gate
 from .result import CommandResult, Finding, NextAction, Outcome
 
 COMMAND = "iii deploy missions"
@@ -388,6 +388,7 @@ def _result(
         target=target,
         findings=((Finding(code, detail),) if detail else ())
         + vehicle_gate.gate_findings(gate)
+        + arming_lease.findings(payload.get("arming_hold"))
         + (runtime_boot.findings(boot) if outcome is Outcome.SUCCESS else ()),
         payload_schema=SCHEMA,
         payload=payload,
@@ -419,6 +420,7 @@ def deploy(args: argparse.Namespace) -> CommandResult:
     stream = getattr(args, "_iii_progress_stream", None)
     target = _target(args)
     payload: dict[str, Any] = {"schema": SCHEMA, "host": args.host, "dry_run": dry_run}
+    lease = None
     try:
         workspace = _workspace(_environment(args))
         source_root = workspace / MISSION_SOURCE
@@ -449,6 +451,13 @@ def deploy(args: argparse.Namespace) -> CommandResult:
             payload["vehicle_gate"] = gate.as_dict()
             if not gate.allowed:
                 return vehicle_gate.rejection(COMMAND, gate, target=target)
+            # Arming is held from right after the gate until the restart ends
+            # the hold with the arming authority (arming audit D4).
+            lease = arming_lease.for_host(
+                host_resolution.connect_address(args.host) or args.host,
+                name="deploy_missions", reason="iii deploy missions: installing the mission catalog",
+            ).take()
+            payload["arming_hold"] = lease.note()
 
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             share = payload["remote_share"]
@@ -471,6 +480,8 @@ def deploy(args: argparse.Namespace) -> CommandResult:
             # The Pi's source copy follows its install, as after a build deploy.
             for relative in (*ASSET_DIRECTORIES, "config"):
                 _rsync(args, source_root / relative, f"{args.remote_workspace}/{MISSION_SOURCE}/{relative}")
+            lease.forget()
+            payload["arming_hold"] = lease.note()
             restarted = _ssh(args, RESTART)
             payload["restarted"] = restarted.returncode == 0
             if restarted.returncode:
@@ -499,6 +510,10 @@ def deploy(args: argparse.Namespace) -> CommandResult:
             Outcome.FAILED, "III_DEPLOY_MISSIONS_FAILED",
             "The missions were not installed.", payload, detail=str(exc), target=target,
         )
+    finally:
+        # Ended before the restart: release the hold (the restart ends it itself).
+        if lease is not None and lease.owner is not None:
+            lease.release()
     return _result(
         Outcome.SUCCESS, "III_DEPLOY_MISSIONS_INSTALLED",
         f"{len(changes)} missions were installed on the Pi and the runtime services restarted; "

@@ -215,14 +215,28 @@ class RuntimeApiClient:
 
         return self._request("POST", "/cli/configuration/sync-defaults", body)
 
-    def configuration_sync_hold(self, hold: bool) -> dict[str, Any]:
-        """Hold (or release) arming around ``iii config sync``'s file write.
+    def arming_hold(
+        self,
+        *,
+        hold: bool,
+        name: str | None = None,
+        reason: str | None = None,
+        lease_s: float | None = None,
+        owner: str | None = None,
+    ) -> dict[str, Any]:
+        """A lease hold at III's arming authority (``POST /cli/arming/hold``).
 
-        ``{"authority": bool, "held": bool}``; nothing is held when no arming
-        authority runs.
+        ``hold`` with ``name``, ``reason`` and ``lease_s`` places one (or
+        renews ``owner``); ``hold=False`` with ``owner`` releases it.
+        ``{"authority", "held", "owner", "lease_s", "detail"}``; nothing is
+        held when the authority is unreachable (III shut down).
         """
 
-        return self._request("POST", "/cli/configuration/sync-hold", {"hold": hold})
+        body: dict[str, Any] = {"hold": bool(hold)}
+        for key, value in (("name", name), ("reason", reason), ("lease_s", lease_s), ("owner", owner)):
+            if value is not None:
+                body[key] = value
+        return self._request("POST", "/cli/arming/hold", body)
 
     def configuration_living_set(
         self, runtime_profile: str | None = None, reference: str | None = None

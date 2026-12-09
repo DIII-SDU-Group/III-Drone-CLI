@@ -24,10 +24,11 @@ Two ways to write, chosen on the runtime host:
 - III is shut down, or booted with another profile: the living files are
   written directly, since no server holds them.
 
-Arming is held at III's arming authority while either writes: the Runtime
-API's sync route holds it around the server's batch, and the file write asks
-the Runtime API to hold it (``POST /cli/configuration/sync-hold``) when an
-authority runs; with III shut down none runs and nothing is held.
+Arming is held at III's arming authority while either writes: the
+configuration server holds it around its batch (as around every write), and
+the file write asks the Runtime API for a lease hold (``POST
+/cli/arming/hold``, ``arming_lease``) when an authority runs; with III shut
+down none runs and nothing is held.
 
 Both are refused on an aircraft profile unless PX4 reports the aircraft
 disarmed and landed; ``--force`` proceeds only when that state is unknown or
@@ -53,6 +54,7 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from .arming_lease import ArmingLease
 from .host_clock import vehicle_refusal
 from .result import CommandResult, Finding, NextAction, Outcome
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
@@ -335,27 +337,17 @@ def vehicle_gate(environment: Mapping[str, str], profile: str, *, force: bool) -
     return VehicleGate(False, flying, reason, overridable=overridable)
 
 
-def hold_arming(environment: Mapping[str, str], hold: bool) -> dict[str, Any]:
-    """Hold or release arming at III's arming authority around the file write."""
+FILE_HOLD_REASON = "iii config sync writing the living files"
+FILE_HOLD_LEASE_S = 60.0
 
-    try:
-        reply = runtime_api(environment).configuration_sync_hold(hold)
-    except RuntimeApiError as exc:
-        detail = (
-            "the Runtime API has no sync hold (an older runtime)"
-            if "HTTP 404" in str(exc)
-            else f"the Runtime API could not be asked ({exc})"
-        )
-        return {"authority": None, "held": False, "detail": f"{detail}; no arming hold was placed"}
-    held = bool(reply.get("held"))
-    authority = reply.get("authority")
-    if held:
-        detail = "arming was held at the arming authority during the write"
-    elif authority is False:
-        detail = "no arming authority runs (III shut down), so no arming hold was needed"
-    else:
-        detail = "no arming hold was placed"
-    return {"authority": authority, "held": held, "detail": detail}
+
+def hold_arming(environment: Mapping[str, str]) -> ArmingLease:
+    """A lease hold at III's arming authority around the file write (see ``arming_lease``)."""
+
+    return ArmingLease(
+        lambda: runtime_api(environment), name="config_sync", reason=FILE_HOLD_REASON,
+        lease_s=FILE_HOLD_LEASE_S,
+    ).take()
 
 
 def write_path(
@@ -863,12 +855,12 @@ def apply(args: argparse.Namespace) -> CommandResult:
                     ),
                 )
             return _server_outcome(payload, reply)
-        hold = hold_arming(environment, True)
+        lease = hold_arming(environment)
+        hold = lease.note()
         try:
             payload["result"] = write_defaults(payload, document, environment=environment)
         finally:
-            if hold["held"]:
-                hold_arming(environment, False)
+            lease.release()
         payload["result"]["write_path"] = "file"
         payload["arming_hold"] = hold
     except Exception as exc:  # noqa: BLE001 - every refusal is a typed result

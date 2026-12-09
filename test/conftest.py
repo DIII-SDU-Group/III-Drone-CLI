@@ -25,6 +25,40 @@ def _vehicle_gate_allows(monkeypatch):
     )
 
 
+class FakeArmingApi:
+    """The Pi's Runtime API lease holds (POST /cli/arming/hold): every request recorded."""
+
+    def __init__(self):
+        self.requests = []
+        self.reachable = True
+        self.count = 0
+
+    def arming_hold(self, **body):
+        self.requests.append(body)
+        if not body.get("hold"):
+            return {"authority": True, "held": False, "owner": body.get("owner"), "lease_s": 0.0,
+                    "detail": "released"}
+        if not self.reachable:
+            return {"authority": False, "held": False, "owner": None, "lease_s": 0.0,
+                    "detail": "III's arming authority has not reported (it runs while III is booted)"}
+        owner = body.get("owner")
+        if owner is None:
+            self.count += 1
+            owner = f"runtime_api/cli/{body['name']}/{self.count}"
+        return {"authority": True, "held": True, "owner": owner, "lease_s": body.get("lease_s"), "detail": "held"}
+
+
+@pytest.fixture(autouse=True)
+def arming_api(monkeypatch):
+    """Unit tests have no Pi: deploy and provision's arming lease goes to this fake."""
+
+    from iii import arming_lease
+
+    api = FakeArmingApi()
+    monkeypatch.setattr(arming_lease, "lease_client", lambda api_host: api)
+    return api
+
+
 @pytest.fixture(autouse=True)
 def _pi_boots(monkeypatch):
     """Unit tests have no Pi: provisioning reads no boot state; tests of the wait replace this."""

@@ -70,6 +70,32 @@ def _host_forward(command: str, args: list[str]) -> bool:
     return container_manager.execute_cli(command, args)
 
 
+FORCE_HELP = (
+    "Override only a vehicle state PX4 has not reported (no PX4 link): on real and opti_track this "
+    "command is refused while PX4 reports the aircraft armed or in the air, and --force never "
+    "overrides that."
+)
+
+
+def _daemon_refused(exc: Exception) -> bool:
+    """A refusal by the daemon (in flight, the authority in use, a PX4 log download): printed, exit 1."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict) or not getattr(exc, "code", None):
+        return False
+    print(str(exc))
+    for refusal in response.get("refusals") or []:
+        if refusal.get("code") in (response.get("blocking") or []) and refusal.get("resolve"):
+            print(f"  {refusal.get('code')}: {refusal.get('resolve')}")
+    if response.get("overridable"):
+        print("Pass --force to override a vehicle state PX4 has not reported (never an armed or flying aircraft).")
+    return True
+
+
+def _forced(args) -> dict:
+    """``force`` for the daemon client, only when set (an older client takes none)."""
+    return {"force": True} if getattr(args, "force", False) else {}
+
+
 def _remote_runtime_client() -> "RuntimeApiClient":
     return RuntimeApiClient.from_env()
 
@@ -595,6 +621,7 @@ def stop(args):
             "/home/iii/.local/bin/iii system stop",
             _filter_args(
                 [
+                    "--force" if getattr(args, "force", False) else "",
                     "--skip-cleanup" if args.skip_cleanup else "",
                     "--include-dependencies" if args.include_dependencies else "",
                     "--select-nodes" if args.select_nodes else "",
@@ -611,6 +638,7 @@ def stop(args):
                 "cleanup": not args.skip_cleanup,
                 "select_nodes": args.select_nodes,
                 "include_dependencies": args.include_dependencies,
+                **_forced(args),
             },
         )
         _exit_remote_response(
@@ -626,14 +654,20 @@ def stop(args):
         f"Stopping system: target={target}, scope={_scope_text(args.select_nodes, args.include_dependencies)} ...",
         flush=True,
     )
-    result = _run_followed(
-        args,
-        client,
-        "stop",
-        cleanup=not args.skip_cleanup,
-        select_nodes=args.select_nodes,
-        include_dependencies=args.include_dependencies,
-    )
+    try:
+        result = _run_followed(
+            args,
+            client,
+            "stop",
+            cleanup=not args.skip_cleanup,
+            select_nodes=args.select_nodes,
+            include_dependencies=args.include_dependencies,
+            **_forced(args),
+        )
+    except RuntimeError as exc:
+        if _daemon_refused(exc):
+            exit(1)
+        raise
     _print_result_summary(result, operation="stop")
     if not result["success"] and result.get("error"):
         print(result["error"])
@@ -648,6 +682,7 @@ def restart(args):
             "/home/iii/.local/bin/iii system restart",
             _filter_args(
                 [
+                    "--force" if getattr(args, "force", False) else "",
                     "--cold" if args.cold else "",
                     "--include-dependencies" if args.include_dependencies else "",
                     "--select-nodes" if args.select_nodes else "",
@@ -664,6 +699,7 @@ def restart(args):
                 "cold": args.cold,
                 "select_nodes": args.select_nodes,
                 "include_dependencies": args.include_dependencies,
+                **_forced(args),
             },
         )
         _exit_remote_response(
@@ -679,14 +715,20 @@ def restart(args):
         f"Restarting system: mode={mode}, scope={_scope_text(args.select_nodes, args.include_dependencies)} ...",
         flush=True,
     )
-    result = _run_followed(
-        args,
-        client,
-        "restart",
-        cold=args.cold,
-        select_nodes=args.select_nodes,
-        include_dependencies=args.include_dependencies,
-    )
+    try:
+        result = _run_followed(
+            args,
+            client,
+            "restart",
+            cold=args.cold,
+            select_nodes=args.select_nodes,
+            include_dependencies=args.include_dependencies,
+            **_forced(args),
+        )
+    except RuntimeError as exc:
+        if _daemon_refused(exc):
+            exit(1)
+        raise
     summary_operation = (
         "stop"
         if (
@@ -744,6 +786,7 @@ def shutdown(args):
             "/home/iii/.local/bin/iii system shutdown",
             _filter_args(
                 [
+                    "--force" if getattr(args, "force", False) else "",
                     "--keep-session" if args.keep_session else "",
                     "--include-dependencies" if args.include_dependencies else "",
                     "--select-nodes" if args.select_nodes else "",
@@ -759,6 +802,7 @@ def shutdown(args):
             {
                 "select_nodes": args.select_nodes,
                 "include_dependencies": args.include_dependencies,
+                **_forced(args),
             },
         )
         _exit_remote_response(
@@ -780,8 +824,11 @@ def shutdown(args):
             "shutdown",
             select_nodes=args.select_nodes,
             include_dependencies=args.include_dependencies,
+            **_forced(args),
         )
     except RuntimeError as exc:
+        if _daemon_refused(exc):
+            exit(1)
         if str(exc) != "System is not booted.":
             raise
         result = {"success": True, "message": "System runtime is not booted."}
@@ -1003,6 +1050,8 @@ def service(args):
         forwarded_args = [args.service_action]
         if getattr(args, "service_id", None):
             forwarded_args.append(args.service_id)
+        if getattr(args, "force", False):
+            forwarded_args.append("--force")
         success = _host_forward(
             "/home/iii/.local/bin/iii system service", forwarded_args
         )
@@ -1015,7 +1064,11 @@ def service(args):
             "stop": RUNTIME_SERVICE_STOP,
             "restart": RUNTIME_SERVICE_RESTART,
         }[args.service_action]
-        response = _remote_followed(args, command_id, {"service_id": args.service_id})
+        response = _remote_followed(
+            args,
+            command_id,
+            {"service_id": args.service_id, **(_forced(args) if args.service_action != "start" else {})},
+        )
         if not response.get("accepted"):
             _print_remote_rejection(response)
             exit(1)
@@ -1050,7 +1103,15 @@ def service(args):
         flush=True,
     )
     del method
-    result = _run_followed(args, client, f"service_{args.service_action}", args.service_id)
+    try:
+        result = _run_followed(
+            args, client, f"service_{args.service_action}", args.service_id,
+            **(_forced(args) if args.service_action != "start" else {}),
+        )
+    except RuntimeError as exc:
+        if _daemon_refused(exc):
+            exit(1)
+        raise
     print(f"{args.service_id}: {_service_text(result)}")
     if result.get("error"):
         print(result["error"])
@@ -1064,6 +1125,8 @@ def daemon(args):
         forwarded_args = [args.daemon_action]
         if getattr(args, "follow", False):
             forwarded_args.append("--follow")
+        if getattr(args, "force", False):
+            forwarded_args.append("--force")
         success = _host_forward(
             "/home/iii/.local/bin/iii system daemon", forwarded_args
         )
@@ -1073,6 +1136,12 @@ def daemon(args):
             "Remote daemon systemd control is not forwarded over SSH. Use the runtime API service locally or an explicit SSH workflow."
         )
         exit(1)
+
+    if args.daemon_action in {"stop", "restart"}:
+        refusal = _daemon_stop_refusal(f"daemon_{args.daemon_action}", force=bool(getattr(args, "force", False)))
+        if refusal is not None:
+            print(refusal)
+            exit(1)
 
     if args.daemon_action in {"start", "stop", "restart", "status"}:
         result = subprocess.run(
@@ -1089,6 +1158,42 @@ def daemon(args):
         exit(result.returncode)
 
     raise RuntimeError(f"Unknown daemon action: {args.daemon_action}")
+
+
+def _daemon_stop_refusal(operation: str, *, force: bool) -> str | None:
+    """Why the daemon must not stop now (refused in flight), or None.
+
+    systemd stops the daemon, so the daemon is asked first (``lifecycle_check``):
+    on real and opti_track it refuses while PX4 reports the aircraft armed or
+    in the air; ``--force`` overrides only a state PX4 has not reported. A
+    daemon that is not running has nothing to protect; one that does not
+    answer leaves the state unknown, which --force overrides.
+    """
+    client = _local_client()
+    if not client.socket_path.exists():
+        return None
+    try:
+        client.lifecycle_check(operation, force=force)
+    except ConnectionRefusedError:
+        return None
+    except RuntimeError as exc:
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict) and getattr(exc, "code", None):
+            lines = [str(exc)]
+            if response.get("overridable"):
+                lines.append("Pass --force to override a vehicle state PX4 has not reported "
+                             "(never an armed or flying aircraft).")
+            return "\n".join(lines)
+        if force:
+            return None
+        return (f"The system daemon did not answer the in-flight check ({exc}), so the aircraft's state is "
+                "unknown. Pass --force when you know the aircraft is disarmed on the ground.")
+    except OSError as exc:
+        if force:
+            return None
+        return (f"The system daemon could not be asked ({exc}), so the aircraft's state is unknown. "
+                "Pass --force when you know the aircraft is disarmed on the ground.")
+    return None
 
 
 def kill_session(args):
@@ -1205,6 +1310,7 @@ def initialize(parser):
         action="store_true",
         help="Will also stop selected nodes dependencies.",
     )
+    stop_parser.add_argument("--force", action="store_true", help=FORCE_HELP)
 
     restart_parser = subparsers.add_parser("restart", help="Restarts the system")
     restart_parser.set_defaults(func=restart)
@@ -1224,6 +1330,7 @@ def initialize(parser):
         action="store_true",
         help="Will also restart selected nodes dependencies.",
     )
+    restart_parser.add_argument("--force", action="store_true", help=FORCE_HELP)
 
     status_parser = subparsers.add_parser("status", help="Displays the system status")
     status_parser.set_defaults(func=status)
@@ -1251,6 +1358,7 @@ def initialize(parser):
         action="store_true",
         help="Will also shutdown selected nodes dependencies.",
     )
+    shutdown_parser.add_argument("--force", action="store_true", help=FORCE_HELP)
 
     boot_parser = subparsers.add_parser("boot", help="Boots the system")
     boot_parser.set_defaults(func=boot)
@@ -1337,6 +1445,8 @@ def initialize(parser):
             "service_id",
             help="Service identifier from the system specification.",
         ).completer = SelectServicesCompleter
+        if action != "start":
+            service_action_parser.add_argument("--force", action="store_true", help=FORCE_HELP)
 
     daemon_parser = subparsers.add_parser(
         "daemon", help="Controls the systemd-owned III daemon"
@@ -1354,6 +1464,8 @@ def initialize(parser):
     for action, help_text in daemon_help.items():
         daemon_action_parser = daemon_subparsers.add_parser(action, help=help_text)
         daemon_action_parser.set_defaults(func=daemon)
+        if action in ("stop", "restart"):
+            daemon_action_parser.add_argument("--force", action="store_true", help=FORCE_HELP)
 
     daemon_logs_parser = daemon_subparsers.add_parser(
         "logs", help="Shows daemon journal logs"

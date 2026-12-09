@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence, TextIO
 
-from . import gc, gc_pin, host_resolution, mission_selection_reset, runtime_boot, stored_host, vehicle_gate
+from . import arming_lease, gc, gc_pin, host_resolution, mission_selection_reset, runtime_boot, stored_host, vehicle_gate
 from .flight_data import Progress, _duration
 from .result import CommandResult, Finding, NextAction, Outcome
 
@@ -34,6 +34,8 @@ OPTI_TRACK_LAB_ROS_DOMAIN = 0
 WIFI_VARIABLES_PREVIEW = "@<private 0600 Wi-Fi variables file>"
 WIFI_INPUT_INVALID = "III_DEVELOPER_HOST_WIFI_INPUT_INVALID"
 WIFI_REQUIRED = "III_DEVELOPER_HOST_WIFI_REQUIRED"
+# The playbook runs minutes before it restarts the daemon (more with --full).
+PROVISION_ARMING_LEASE_S = 900.0
 # real and opti_track each keep their own Wi-Fi client on the Pi, in a root-only
 # slot file; provisioning activates the slot of the provisioned profile. These
 # mirror iii_wifi_slot_* in deployment/ansible/vars.
@@ -668,6 +670,16 @@ def provision(args: argparse.Namespace) -> CommandResult:
             problem = _wifi_slot_problem(target, args.profile)
             if problem is not None:
                 return _provision_input_error(WIFI_REQUIRED, problem, "wifi")
+    lease: arming_lease.ArmingLease | None = None
+    if not dry_run:
+        # Arming is held from right after the gate; the playbook's restart of
+        # the daemon and the Runtime API ends the hold with the arming
+        # authority (arming audit D4), and the lease bounds it otherwise.
+        lease = arming_lease.for_host(
+            host_resolution.connect_address(args.host) or args.host,
+            name="host_provision", reason="iii host provision: converging the Pi before its restart",
+            lease_s=PROVISION_ARMING_LEASE_S,
+        ).take()
     command = [
         binary or "ansible-playbook",
         "-i",
@@ -716,6 +728,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
         stream.flush()
     selection_reset = _reset_mission_selection(args, target, dry_run=dry_run)
     if selection_reset["returncode"] not in {0, None}:
+        if lease is not None:
+            lease.release()
         return _direct_result(
             command="iii host provision",
             target=target,
@@ -730,16 +744,25 @@ def provision(args: argparse.Namespace) -> CommandResult:
             mission_selection=selection_reset,
         )
 
-    if wifi is None:
-        result = run(command)
-    elif dry_run or wifi.passphrase is None:
-        result = _run([*command, "-e", WIFI_VARIABLES_PREVIEW], dry_run=True)
-    else:
-        # The secret travels only in an owner-only file that is deleted after
-        # the run; the retained command shows its path, never its content.
-        with tempfile.TemporaryDirectory(prefix="iii-wifi-") as private:
-            variables = _write_wifi_variables(Path(private), wifi)
-            result = run([*command, "-e", f"@{variables}"])
+    result: dict[str, Any] | None = None
+    lease_note = lease.note() if lease is not None else None
+    try:
+        if wifi is None:
+            result = run(command)
+        elif dry_run or wifi.passphrase is None:
+            result = _run([*command, "-e", WIFI_VARIABLES_PREVIEW], dry_run=True)
+        else:
+            # The secret travels only in an owner-only file that is deleted after
+            # the run; the retained command shows its path, never its content.
+            with tempfile.TemporaryDirectory(prefix="iii-wifi-") as private:
+                variables = _write_wifi_variables(Path(private), wifi)
+                result = run([*command, "-e", f"@{variables}"])
+    finally:
+        if lease is not None:
+            if result is not None and result.get("returncode") == 0:
+                lease.forget()  # the restart ended it
+            else:
+                lease.release()
     success = (
         f"Developer host provisioning{' (full run)' if full else ''} completed; the system "
         "daemon and the Runtime API were restarted and the mission selection was reset to the "
@@ -769,6 +792,8 @@ def provision(args: argparse.Namespace) -> CommandResult:
         boot, boot_failed = _boot_wait(args, target)
         notes += runtime_boot.findings(boot)
         success += runtime_boot.summary(boot)
+    if lease_note is not None:
+        notes += arming_lease.findings(lease_note)
     return _direct_result(
         command="iii host provision",
         target=target,

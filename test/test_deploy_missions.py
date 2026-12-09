@@ -311,3 +311,43 @@ def test_an_install_over_wifi_is_refused(pi, checkout, remote, monkeypatch):
     result = deploy_missions.deploy(_args(pi, checkout))
     assert result.code == vehicle_gate.GATE_REJECTED
     assert remote["restart"] == 0 and remote["rsync"] == []
+
+
+def test_arming_is_held_from_the_gate_until_the_restart(pi, checkout, remote, monkeypatch, arming_api):
+    """D4: held while the catalog is swapped; the restart ends it with the authority."""
+    _edit_hover_tree(checkout)
+    held = []
+    original = deploy_missions._ssh
+
+    def ssh(args, script, **kwargs):
+        if script == deploy_missions.RESTART:
+            held.append([request["hold"] for request in arming_api.requests])
+        return original(args, script, **kwargs)
+
+    monkeypatch.setattr(deploy_missions, "_ssh", ssh)
+
+    result = deploy_missions.deploy(_args(pi, checkout))
+
+    assert result.code == "III_DEPLOY_MISSIONS_INSTALLED"
+    assert held == [[True]]
+    assert arming_api.requests[0]["name"] == "deploy_missions"
+    assert [request["hold"] for request in arming_api.requests] == [True]  # never released: the restart ends it
+    assert result.payload["arming_hold"]["detail"].startswith("held until the restart")
+
+
+def test_a_refused_catalog_releases_the_hold(pi, checkout, remote, monkeypatch, arming_api):
+    _edit_hover_tree(checkout)
+    original = deploy_missions._ssh
+
+    def ssh(args, script, **kwargs):
+        if "catalog-staging" in script and "BACKUP" in script:
+            return subprocess.CompletedProcess(script, 1, "", "refused")
+        return original(args, script, **kwargs)
+
+    monkeypatch.setattr(deploy_missions, "_ssh", ssh)
+    monkeypatch.setattr(deploy_missions, "_swap_script", lambda *_a: "catalog-staging BACKUP swap")
+
+    result = deploy_missions.deploy(_args(pi, checkout))
+
+    assert result.code != "III_DEPLOY_MISSIONS_INSTALLED"
+    assert arming_api.requests[-1] == {"hold": False, "owner": "runtime_api/cli/deploy_missions/1"}
