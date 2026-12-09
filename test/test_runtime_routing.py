@@ -48,6 +48,8 @@ def _native_install(tmp_path: Path, profile="dev", host=None, **environment):
         "III_GC_INSTALL_ROOT": str(root),
         "III_GC_INSTALL_PROFILE": profile,
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        # The operation registry: never the real ~/.local/state/iii/operations.
+        "XDG_STATE_HOME": str(tmp_path / "state"),
         **environment,
     }
     if host is not None:
