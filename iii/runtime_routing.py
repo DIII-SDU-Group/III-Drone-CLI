@@ -17,9 +17,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import threading
-import time
 from typing import Any, Mapping, Sequence, TextIO
-from urllib.parse import urlsplit
 
 from . import host_resolution, stored_host
 from .result import NESTED_OUTPUT_ENV, CommandResult, Finding, NextAction, Outcome
@@ -86,28 +84,11 @@ encoded = json.dumps(records, sort_keys=True, separators=(',', ':')).encode()
 print(json.dumps({'sha256': hashlib.sha256(encoded).hexdigest(), 'profile': profile}))
 """.strip()
 
-# Lifecycle commands (boot, start, stop, restart, shutdown) are single
-# blocking daemon calls on the runtime host and print their result only at
-# the end, which can take minutes. While one runs, the ground computer polls
-# the daemon's non-blocking readiness snapshot over a second connection and
-# reports each change, so the operator sees what the runtime is waiting for.
-PROGRESS_POLL_INTERVAL_SEC = 3.0
-PROGRESS_HEARTBEAT_SEC = 15.0
-PROGRESS_PROBE_TIMEOUT_SEC = 10.0
-
-_STATUS_PROBE_SCRIPT = r"""
-import json
-try:
-    from iii_drone_runtime.daemon.client import DaemonClient
-    client = DaemonClient()
-    if not client.socket_path.exists():
-        print(json.dumps({"daemon": "absent"}))
-    else:
-        print(json.dumps({"daemon": "up", "status": client.runtime_status()}))
-except Exception as exc:
-    print(json.dumps({"daemon": "error", "error": str(exc)}))
-""".strip()
-
+# Lifecycle commands (boot, start, stop, restart, shutdown, service commands)
+# run as one daemon operation on the runtime host; the runtime host's CLI
+# prints the operation's steps live on its stderr (iii.lifecycle_progress, the
+# same steps the GUI shows), and this computer passes them through as they
+# come while it captures the command's result.
 
 def _operator_stderr(text: str) -> str:
     """Remote stderr without shell noise that says nothing about the command.
@@ -124,33 +105,6 @@ def _operator_stderr(text: str) -> str:
     return "".join(kept)
 
 
-def _status_lines(status: Mapping[str, Any]) -> dict[str, str]:
-    """One readable state per node and service of a runtime snapshot."""
-    lines: dict[str, str] = {}
-    for name, state in sorted((status.get("managed_nodes") or {}).items()):
-        lines[name] = str(state)
-    for name, service in sorted((status.get("services") or {}).items()):
-        if service.get("ready"):
-            text = "ready"
-        elif service.get("alive"):
-            reason = service.get("reason")
-            text = f"running, not ready yet ({reason})" if reason else "running, not ready yet"
-        else:
-            text = "not running"
-        if service.get("exits"):
-            text += f", restarted {service['exits']}x"
-        lines[name] = text
-    return lines
-
-
-def _waiting_on(lines: Mapping[str, str]) -> list[str]:
-    return [
-        f"{name}: {state}"
-        for name, state in lines.items()
-        if not (state == "active" or state.startswith("ready"))
-    ]
-
-
 _PROGRESS_ACTIONS = {
     ("system", "boot"): "boot the runtime",
     ("system", "start"): "start the runtime",
@@ -158,33 +112,6 @@ _PROGRESS_ACTIONS = {
     ("system", "restart"): "restart the runtime",
     ("system", "shutdown"): "shut the runtime down",
 }
-
-
-def _change_report(
-    previous: Mapping[str, str], current: Mapping[str, str], nodes: Mapping[str, Any]
-) -> list[str]:
-    """Lines describing what changed since the last snapshot.
-
-    Managed nodes that changed state are grouped into one line per state,
-    with a count of active nodes; services get one line each, with the reason
-    when one is not ready.
-    """
-    reports: list[str] = []
-    changed_nodes: dict[str, list[str]] = {}
-    for name in nodes:
-        if previous.get(name) != current.get(name):
-            changed_nodes.setdefault(current[name], []).append(name)
-    if changed_nodes:
-        active = sum(1 for name in nodes if current.get(name) == "active")
-        for state, names in sorted(changed_nodes.items()):
-            reports.append(
-                f"nodes {state}: {', '.join(sorted(names))} "
-                f"({active} of {len(nodes)} active)"
-            )
-    for name, text in current.items():
-        if name not in nodes and previous.get(name) != text:
-            reports.append(f"{name}: {text}")
-    return reports
 
 
 class RuntimeRoutingError(RuntimeError):
@@ -343,6 +270,65 @@ def _json_object(output: str, description: str) -> dict[str, Any]:
 
 def _run(command: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(command), check=False, text=True, **kwargs)
+
+
+def _run_streaming_stderr(
+    command: Sequence[str], progress: TextIO, run_kwargs: Mapping[str, Any]
+) -> subprocess.CompletedProcess[str]:
+    """Like ``_run`` with ``capture_output``, but each stderr line is also written to ``progress`` at once.
+
+    Bounded by ``run_kwargs['timeout']`` like ``_run`` (``TimeoutExpired`` with
+    what was captured).
+    """
+    timeout = run_kwargs.get("timeout")
+    input_text = run_kwargs.get("input")
+    process = subprocess.Popen(
+        list(command),
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    def pump_stdout() -> None:
+        if process.stdout is not None:
+            stdout_parts.append(process.stdout.read())
+
+    def pump_stderr() -> None:
+        if process.stderr is None:
+            return
+        for line in iter(process.stderr.readline, ""):
+            stderr_parts.append(line)
+            shown = _operator_stderr(line)
+            if shown:
+                progress.write(shown)
+                progress.flush()
+
+    readers = [threading.Thread(target=pump_stdout, daemon=True), threading.Thread(target=pump_stderr, daemon=True)]
+    for reader in readers:
+        reader.start()
+    if input_text is not None and process.stdin is not None:
+        try:
+            process.stdin.write(input_text)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        for reader in readers:
+            reader.join(timeout=1.0)
+        raise subprocess.TimeoutExpired(
+            list(command), timeout, output="".join(stdout_parts), stderr="".join(stderr_parts)
+        )
+    for reader in readers:
+        reader.join()
+    return subprocess.CompletedProcess(list(command), process.returncode, "".join(stdout_parts), "".join(stderr_parts))
 
 
 def _positive_number(
@@ -507,14 +493,6 @@ class RuntimeRoute:
     def _execution_command(self, child_args: Sequence[str], *, tty: bool) -> list[str]:
         return self._remote_command(shlex.join([REMOTE_CLI, *child_args]), tty=tty)
 
-    def _status_probe_command(self) -> list[str]:
-        runtime_source = f"{REMOTE_WORKSPACE}/src/III-Drone-Runtime"
-        return self._remote_command(
-            f"env PYTHONPATH={shlex.quote(runtime_source)}:\"${{PYTHONPATH:-}}\" "
-            + shlex.join(["python3", "-c", _STATUS_PROBE_SCRIPT]),
-            tty=False,
-        )
-
     def _remote_command(self, program: str, *, tty: bool) -> list[str]:
         """Run ``program`` (a shell command) in the runtime's environment."""
         if self.route == "container":
@@ -612,7 +590,8 @@ class RuntimeRoute:
                 completed = self._run_with_progress(command, argv, progress, run_kwargs)
         except subprocess.TimeoutExpired as exc:
             return self._timeout_result(argv, exc)
-        if completed.stderr and stderr_stream is not None:
+        # Streamed live already when progress was passed through.
+        if completed.stderr and stderr_stream is not None and progress is None:
             shown = completed.stderr if output == "json" else _operator_stderr(completed.stderr)
             if shown:
                 stderr_stream.write(shown)
@@ -719,92 +698,12 @@ class RuntimeRoute:
         progress: TextIO,
         run_kwargs: Mapping[str, Any],
     ) -> subprocess.CompletedProcess[str]:
-        """Run ``command`` captured while reporting the runtime's progress."""
-        outcome: dict[str, Any] = {}
-
-        def worker() -> None:
-            try:
-                outcome["completed"] = _run(command, **run_kwargs)
-            except BaseException as exc:  # re-raised in the caller's thread
-                outcome["error"] = exc
-
-        thread = threading.Thread(target=worker, daemon=True)
-        started = time.monotonic()
+        """Run ``command`` captured, passing the runtime host's live progress (its stderr) through."""
         operation = " ".join(_strip_host(argv))
-
-        def say(text: str) -> None:
-            elapsed = time.monotonic() - started
-            progress.write(f"  [{elapsed:4.0f} s] {text}\n")
-            progress.flush()
-
         action = _PROGRESS_ACTIONS.get(tuple(operation.split()[:2]), operation)
-        progress.write(f"Waiting for {self.where} to {action}:\n")
+        progress.write(f"{self.where}: {action}; its steps follow as they happen:\n")
         progress.flush()
-        thread.start()
-        previous: dict[str, str] = {}
-        daemon_state = ""
-        last_report = started
-        while True:
-            thread.join(PROGRESS_POLL_INTERVAL_SEC)
-            if not thread.is_alive():
-                break
-            snapshot = self._probe_status()
-            reported = False
-            state = snapshot.get("daemon", "error")
-            if state != "up":
-                if state != daemon_state:
-                    say(
-                        "system daemon not running yet"
-                        if state == "absent"
-                        else f"runtime status unavailable: {snapshot.get('error', 'no answer')}"
-                    )
-                    reported = True
-            else:
-                if daemon_state != "up":
-                    say("system daemon answering")
-                    reported = True
-                status = snapshot.get("status") or {}
-                nodes = status.get("managed_nodes") or {}
-                lines = _status_lines(status)
-                for text in _change_report(previous, lines, nodes):
-                    say(text)
-                    reported = True
-                previous = lines
-            daemon_state = state
-            now = time.monotonic()
-            if reported:
-                last_report = now
-            elif now - last_report >= PROGRESS_HEARTBEAT_SEC:
-                waiting = _waiting_on(previous) if daemon_state == "up" else []
-                if waiting:
-                    say("still waiting on " + "; ".join(waiting))
-                elif daemon_state == "up" and previous:
-                    say("all nodes and services ready; waiting for the command to return")
-                else:
-                    say("still working")
-                last_report = now
-        if "error" in outcome:
-            raise outcome["error"]
-        say("finished")
-        return outcome["completed"]
-
-    def _probe_status(self) -> dict[str, Any]:
-        try:
-            completed = _run(
-                self._status_probe_command(),
-                capture_output=True,
-                timeout=PROGRESS_PROBE_TIMEOUT_SEC,
-            )
-        except subprocess.TimeoutExpired:
-            return {"daemon": "error", "error": "status probe timed out"}
-        for line in reversed((completed.stdout or "").splitlines()):
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                return value
-        return {"daemon": "error", "error": f"status probe exited with status {completed.returncode}"}
+        return _run_streaming_stderr(command, progress, run_kwargs)
 
     def _timeout_result(
         self, argv: Sequence[str], exc: subprocess.TimeoutExpired

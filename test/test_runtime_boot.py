@@ -109,8 +109,10 @@ def test_an_agent_that_comes_up_late_within_the_bound_is_waited_for():
     gate, clock, progress = _wait(_Api([_vehicle(False)], statuses))
     assert gate.decision == runtime_boot.SYNC
     assert 0.0 < clock.now < 45.0
-    assert "micro_ros_agent not running" in progress
-    assert "micro_ros_agent running, not ready" in progress
+    # Coming up is reported as such, never as an error (item 9).
+    assert "micro_ros_agent stopped" in progress
+    assert "micro_ros_agent starting" in progress
+    assert "not running" not in progress
 
 
 def test_a_reading_that_turns_armed_during_the_wait_blocks():

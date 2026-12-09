@@ -260,8 +260,10 @@ def _agent_ready(status: Any) -> tuple[bool, str]:
         return False, f"{AGENT} not reported"
     if agent.get("ready"):
         return True, f"{AGENT} ready"
-    state = "running, not ready" if agent.get("alive") else "not running"
-    return False, f"{AGENT} {state}" + (f" ({agent['reason']})" if agent.get("reason") else "")
+    # Starting is not an error: the daemon's state (lifecycle_text).
+    from .lifecycle_progress import text
+
+    return False, f"{AGENT} {text.service_state_text(agent)}"
 
 
 def wait_for_parameter_gate(

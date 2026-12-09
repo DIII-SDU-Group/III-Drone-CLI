@@ -35,8 +35,10 @@ def test_status_lists_boot_entities_and_the_active_holds(capsys):
     out = capsys.readouterr().out
     boot = out.index("Boot entities")
     services = out.index("\nServices:")
-    assert boot < out.index("arming_authority: alive, ready (starts=2, exits=1, automatic restarts=1)") < services
-    assert out.index("opti_track_pose_relay: dead") > services
+    assert boot < out.index("arming_authority: ready (starts=2, exits=1, automatic restarts=1)") < services
+    # Not started with the stack stopped: stopped, never "dead".
+    assert out.index("opti_track_pose_relay: stopped") > services
+    assert "dead" not in out
     assert "Arming authority:\n  registered with PX4" in out
     assert "holds (PX4 denies arming):" in out
     assert "system_daemon/px4_log_download: PX4 log download running - expires in 8.2 s" in out

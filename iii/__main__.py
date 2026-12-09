@@ -38,6 +38,8 @@ def live_output_command(path: tuple[str, ...], args: argparse.Namespace) -> bool
         return True
     if path == ("system", "status"):
         return bool(getattr(args, "watch", False))
+    if path == ("system", "progress"):
+        return bool(getattr(args, "follow", False))
     if path in {("system", "daemon", "logs"), ("api", "logs")}:
         return bool(getattr(args, "follow", False))
     if path == ("payload", "gripper", "open"):
@@ -55,11 +57,23 @@ ROUTED_PROGRESS_COMMANDS = {
     ("system", "stop"),
     ("system", "restart"),
     ("system", "shutdown"),
+    ("system", "service", "start"),
+    ("system", "service", "stop"),
+    ("system", "service", "restart"),
 }
 
 
 # Commands that stream their progress to the terminal while they run.
 PROGRESS_STREAM_COMMANDS = {
+    # Each lifecycle command's daemon operation, step by step (lifecycle_progress).
+    ("system", "boot"),
+    ("system", "start"),
+    ("system", "stop"),
+    ("system", "restart"),
+    ("system", "shutdown"),
+    ("system", "service", "start"),
+    ("system", "service", "stop"),
+    ("system", "service", "restart"),
     ("deploy", "dev"),
     ("deploy", "build"),
     ("deploy", "missions"),

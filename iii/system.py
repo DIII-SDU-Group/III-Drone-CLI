@@ -82,6 +82,25 @@ def _remote_command(command_id: str, parameters: dict | None = None) -> dict:
         exit(1)
 
 
+def _remote_followed(args, command_id: str, parameters: dict | None = None) -> dict:
+    """A Runtime API lifecycle command while its operation's steps print live.
+
+    The Runtime API names the daemon's operation after the request id.
+    """
+    from uuid import uuid4
+
+    from .lifecycle_progress import following
+
+    try:
+        client = _remote_runtime_client()
+        request_id = f"cli-{uuid4()}"
+        with following(client.lifecycle_progress, request_id, _progress_stream(args)):
+            return client.command(command_id, parameters or {}, request_id=request_id)
+    except RuntimeApiError as exc:
+        print(f"Runtime API error: {exc}")
+        exit(1)
+
+
 def _remote_log_tail(source_id: str, *, lines: int = 200) -> dict:
     try:
         return _remote_runtime_client().log_tail(source_id, lines=lines)
@@ -172,6 +191,36 @@ def _px4_baseline_gate(profile: str) -> None:
     if state.get("rejection"):
         print(state["rejection"])
         exit(1)
+
+
+def _progress_stream(args):
+    """Where the live steps go (stderr in human output; none with --json)."""
+    return getattr(args, "_iii_progress_stream", None)
+
+
+def _lifecycle_call(client, method_name: str, operation_id: str, *args, **kwargs):
+    """A daemon lifecycle call under the CLI's own operation id (when the client takes one)."""
+    import inspect
+
+    method = getattr(client, method_name)
+    try:
+        parameters = inspect.signature(method).parameters.values()
+        accepts = any(p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "operation_id" for p in parameters)
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        kwargs.update({"operation_id": operation_id, "source": "cli"})
+    return method(*args, **kwargs)
+
+
+def _run_followed(args, client, method_name: str, *call_args, **call_kwargs):
+    """Run a daemon lifecycle command while printing its operation's steps live."""
+    from .lifecycle_progress import following, new_operation_id
+
+    operation_id = new_operation_id()
+    fetch = getattr(client, "lifecycle_progress", None)
+    with following(fetch if callable(fetch) else None, operation_id, _progress_stream(args)):
+        return _lifecycle_call(client, method_name, operation_id, *call_args, **call_kwargs)
 
 
 def _filter_args(parts: list[str]) -> list[str]:
@@ -313,14 +362,10 @@ def _print_services_summary(services: dict | None) -> None:
             print(f"  {service_id}: failed - {state.get('error', 'unknown error')}")
             continue
 
-        if "alive" in state or "ready" in state:
-            alive = "alive" if state.get("alive") else "dead"
-            ready = "ready" if state.get("ready") else "waiting"
-            detail = f"{alive}, {ready}"
+        if "alive" in state or "ready" in state or "state" in state:
+            detail = _service_text(state)
             if state.get("pid"):
                 detail += f", pid={state['pid']}"
-            if state.get("reason") and not state.get("ready"):
-                detail += f" - {state['reason']}"
             print(f"  {service_id}: {detail}")
             continue
 
@@ -363,18 +408,25 @@ def _print_degraded_entities(degraded: dict | None) -> None:
         print(f"  {key} ({capability}): {entry.get('reason', 'unknown reason')}")
 
 
+def _service_text(service: dict) -> str:
+    """A service's state, honestly: starting is not an error, exited is (lifecycle_text)."""
+    from .lifecycle_progress import text
+
+    return text.service_state_text(service)
+
+
 def _print_service_states(services: dict) -> None:
+    from .lifecycle_progress import text
+
     for key, state in sorted(services.items()):
-        alive = "alive" if state["alive"] else "dead"
-        ready = "ready" if state["ready"] else "waiting"
-        line = f"  {key}: {alive}, {ready} (starts={state['starts']}, exits={state['exits']}"
+        label, detail, failed = text.service_state(state)
+        line = f"  {key}: {label.replace('_', ' ').upper() if failed else label.replace('_', ' ')} " \
+               f"(starts={state['starts']}, exits={state['exits']}"
         if state.get("restarts"):
             line += f", automatic restarts={state['restarts']}"
         print(line + ")")
-        if state.get("next_restart_in_s") is not None and not state["alive"]:
-            print(f"    restarting in {state['next_restart_in_s']:.1f} s")
-        if not state["ready"]:
-            print(f"    {state['reason']}")
+        if detail:
+            print(f"    {detail}")
 
 
 def _print_arming(arming: dict | None) -> None:
@@ -434,6 +486,11 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     software = _software_line(result.get("software"))
     if software:
         print(software)
+    from .lifecycle_progress import text as lifecycle_text
+
+    operation = lifecycle_text.operation_status_line(result.get("lifecycle_operation"))
+    if operation:
+        print(operation)
     if result.get("session_id"):
         print(f"Log session: {result['session_id']} ({result.get('session_dir')})")
     print("\nManaged nodes:")
@@ -479,7 +536,8 @@ def start(args):
         )
         exit(0 if success else 1)
     if _configuration() == "remote":
-        response = _remote_command(
+        response = _remote_followed(
+            args,
             RUNTIME_START,
             {
                 "activate": not args.skip_activate,
@@ -502,7 +560,10 @@ def start(args):
         flush=True,
     )
     try:
-        result = client.start(
+        result = _run_followed(
+            args,
+            client,
+            "start",
             activate=not args.skip_activate,
             select_nodes=args.select_nodes,
             include_dependencies=args.include_dependencies,
@@ -540,7 +601,8 @@ def stop(args):
         )
         exit(0 if success else 1)
     if _configuration() == "remote":
-        response = _remote_command(
+        response = _remote_followed(
+            args,
             RUNTIME_STOP,
             {
                 "cleanup": not args.skip_cleanup,
@@ -561,7 +623,10 @@ def stop(args):
         f"Stopping system: target={target}, scope={_scope_text(args.select_nodes, args.include_dependencies)} ...",
         flush=True,
     )
-    result = client.stop(
+    result = _run_followed(
+        args,
+        client,
+        "stop",
         cleanup=not args.skip_cleanup,
         select_nodes=args.select_nodes,
         include_dependencies=args.include_dependencies,
@@ -589,7 +654,8 @@ def restart(args):
         )
         exit(0 if success else 1)
     if _configuration() == "remote":
-        response = _remote_command(
+        response = _remote_followed(
+            args,
             RUNTIME_RESTART,
             {
                 "cold": args.cold,
@@ -610,7 +676,10 @@ def restart(args):
         f"Restarting system: mode={mode}, scope={_scope_text(args.select_nodes, args.include_dependencies)} ...",
         flush=True,
     )
-    result = client.restart(
+    result = _run_followed(
+        args,
+        client,
+        "restart",
         cold=args.cold,
         select_nodes=args.select_nodes,
         include_dependencies=args.include_dependencies,
@@ -681,7 +750,8 @@ def shutdown(args):
         )
         exit(0 if success else 1)
     if _configuration() == "remote":
-        response = _remote_command(
+        response = _remote_followed(
+            args,
             RUNTIME_SHUTDOWN,
             {
                 "select_nodes": args.select_nodes,
@@ -701,7 +771,10 @@ def shutdown(args):
             f"Shutting down system runtime: scope={_scope_text(args.select_nodes, args.include_dependencies)} ...",
             flush=True,
         )
-        result = client.shutdown(
+        result = _run_followed(
+            args,
+            client,
+            "shutdown",
             select_nodes=args.select_nodes,
             include_dependencies=args.include_dependencies,
         )
@@ -736,7 +809,7 @@ def boot(args):
         )
         exit(0 if success else 1)
     if _configuration() == "remote":
-        response = _remote_command(RUNTIME_BOOT, {"profile": profile})
+        response = _remote_followed(args, RUNTIME_BOOT, {"profile": profile})
         message = "System boot request accepted."
         if args.attach:
             message += (
@@ -758,7 +831,7 @@ def boot(args):
     _px4_baseline_gate(profile)
     client = _ensure_local_daemon()
     try:
-        response = client.boot(profile)
+        response = _run_followed(args, client, "boot", profile)
     except RuntimeError as exc:
         # Daemon-side policy and configuration rejections are operator-facing
         # failures, not CLI implementation errors. Preserve the exact reason in
@@ -785,6 +858,36 @@ def boot(args):
         success = tmux_handler.start(session_spec, attach=args.attach)
         exit(0 if success else 1)
     exit(1)
+
+
+def progress(args):
+    """``iii system progress``: the running or latest lifecycle operation, step by step."""
+    import sys
+
+    follow = bool(getattr(args, "follow", False))
+    operation_id = getattr(args, "operation", None)
+    if _configuration() == "host":
+        success = _host_forward(
+            "/home/iii/.local/bin/iii system progress",
+            _filter_args(["--follow" if follow else "", *(["--operation", operation_id] if operation_id else [])]),
+        )
+        exit(0 if success else 1)
+    if _configuration() == "remote":
+        fetch = _remote_runtime_client().lifecycle_progress
+    else:
+        client = _local_client()
+        if not client.ping():
+            print("System daemon not running.")
+            exit(1)
+        fetch = client.lifecycle_progress
+    from .lifecycle_progress import show
+
+    try:
+        operation = show(fetch, sys.stdout, operation_id=operation_id, follow=follow)
+    except (RuntimeError, RuntimeApiError) as exc:
+        print(f"The lifecycle progress could not be read: {exc}")
+        exit(1)
+    exit(1 if follow and operation and operation.get("state") == "failed" else 0)
 
 
 def autoboot(args):
@@ -909,16 +1012,12 @@ def service(args):
             "stop": RUNTIME_SERVICE_STOP,
             "restart": RUNTIME_SERVICE_RESTART,
         }[args.service_action]
-        response = _remote_command(command_id, {"service_id": args.service_id})
+        response = _remote_followed(args, command_id, {"service_id": args.service_id})
         if not response.get("accepted"):
             _print_remote_rejection(response)
             exit(1)
         result = _remote_daemon_result(response)
-        alive = "alive" if result.get("alive") else "dead"
-        ready = "ready" if result.get("ready") else "waiting"
-        print(f"{args.service_id}: {alive}, {ready}")
-        if result.get("reason"):
-            print(result["reason"])
+        print(f"{args.service_id}: {_service_text(result)}")
         if result.get("error"):
             print(result["error"])
         exit(0 if result.get("success", False) else 1)
@@ -947,12 +1046,9 @@ def service(args):
         f"{service_verbs[args.service_action]} service {args.service_id} ...",
         flush=True,
     )
-    result = method(args.service_id)
-    alive = "alive" if result.get("alive") else "dead"
-    ready = "ready" if result.get("ready") else "waiting"
-    print(f"{args.service_id}: {alive}, {ready}")
-    if result.get("reason"):
-        print(result["reason"])
+    del method
+    result = _run_followed(args, client, f"service_{args.service_action}", args.service_id)
+    print(f"{args.service_id}: {_service_text(result)}")
     if result.get("error"):
         print(result["error"])
     exit(0 if result.get("success", False) else 1)
@@ -1165,6 +1261,20 @@ def initialize(parser):
         choices=("sim", "real", "opti_track", "hil"),
         help="explicit cold runtime profile for this boot only",
     )
+
+    progress_parser = subparsers.add_parser(
+        "progress",
+        help="Shows the running or latest lifecycle operation step by step (also one the GUI started)",
+        description=(
+            "Every boot, start, stop, restart, shutdown and service command is one operation of steps "
+            "in the system daemon: shutting entities down, the boot-level entities starting and "
+            "becoming ready, each node's lifecycle transitions, the result. This shows the running "
+            "operation, else the latest; --follow follows it to its end."
+        ),
+    )
+    progress_parser.set_defaults(func=progress)
+    progress_parser.add_argument("--follow", action="store_true", help="Follow it until it ends.")
+    progress_parser.add_argument("--operation", default=None, metavar="ID", help="This operation instead.")
 
     autoboot_parser = subparsers.add_parser(
         "autoboot",

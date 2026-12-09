@@ -1012,44 +1012,77 @@ def argparse_namespace(**values):
     return argparse.Namespace(**values)
 
 
-def _lifecycle_run(calls, snapshots, *, command_seconds=0.3, code=0):
-    """Fake ssh: identity, then the lifecycle command, with status probes."""
-    import time
+class _FakeProcess:
+    """A routed lifecycle command on the runtime host: its live stderr, then its stdout."""
 
-    probe_answers = iter(snapshots)
+    def __init__(self, command, *, stderr_lines, stdout, code, line_delay=0.05, hang=False, **_kwargs):
+        import io
+        import threading as _threading
+
+        self.args = command
+        self.returncode = None
+        self._code = code
+        self._hang = hang
+        self._done = _threading.Event()
+        read_out, write_out = os.pipe()
+        read_err, write_err = os.pipe()
+        self.stdout = io.open(read_out, "r")
+        self.stderr = io.open(read_err, "r")
+        self.stdin = None
+
+        def produce():
+            import time as _time
+
+            with io.open(write_err, "w") as err:
+                for line in stderr_lines:
+                    err.write(line)
+                    err.flush()
+                    _time.sleep(line_delay)
+                if hang:
+                    self._done.wait(10.0)
+            with io.open(write_out, "w") as out:
+                out.write(stdout)
+            self._done.set()
+
+        _threading.Thread(target=produce, daemon=True).start()
+
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        self.returncode = self._code if self.returncode is None else self.returncode
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+        self._done.set()
+
+
+def _route_lifecycle(monkeypatch, calls, *, stderr_lines, stdout="System start complete.\n", code=0, hang=False):
+    """Fake ssh: the identity check (run), then the lifecycle command (Popen, streamed)."""
+    events = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        remote = command[-1]
-        if "runtime_status" in remote:
-            try:
-                answer = next(probe_answers)
-            except StopIteration:
-                answer = snapshots[-1]
-            return _completed(command, stdout=json.dumps(answer) + "\n")
-        if len([c for c in calls if "runtime_status" not in c[0][-1]]) == 1:
-            return _completed(command, stdout=_identity("opti_track"))
-        time.sleep(command_seconds)
-        return _completed(command, code=code, stdout="System start complete.\n")
+        return _completed(command, stdout=_identity("opti_track"))
 
-    return run
+    def popen(command, **kwargs):
+        calls.append((command, kwargs))
+        events.append("started")
+        return _FakeProcess(command, stderr_lines=stderr_lines, stdout=stdout, code=code, hang=hang)
+
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    monkeypatch.setattr(runtime_routing.subprocess, "Popen", popen)
+    return events
 
 
-def _snapshot(relay_ready, reason="no fresh pose yet"):
-    return {
-        "daemon": "up",
-        "status": {
-            "managed_nodes": {"tf": "active", "maneuver_controller": "active"},
-            "services": {
-                "opti_track_pose_relay": {
-                    "alive": True,
-                    "ready": relay_ready,
-                    "exits": 0,
-                    "reason": None if relay_ready else reason,
-                }
-            },
-        },
-    }
+STEP_LINES = [
+    "Start (requested from cli):\n",
+    "  [   0.1 s] Start: Configuration server - done: ready (0.0 s)\n",
+    "  [   0.4 s] Start: DDS agent (micro_ros_agent) - running: waiting for topic(s): /fmu/out/vehicle_status (1 s of 60 s)\n",
+    "  [   2.3 s] Start: DDS agent (micro_ros_agent) - done: ready (1.9 s)\n",
+    "  [   5.0 s] Start: tf - done: active (0.8 s)\n",
+    "Start succeeded in 9.2 s.\n",
+]
 
 
 def _start(environment, *extra):
@@ -1063,93 +1096,97 @@ def _start(environment, *extra):
     return code, stdout.value, stderr.value
 
 
-def test_routed_lifecycle_command_reports_runtime_progress(monkeypatch, tmp_path):
-    _root, environment = _native_install(
-        tmp_path, profile="deploy", host="pi.example"
-    )
-    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
-    monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
+class _TimedOutput(_Output):
+    """Records when each line arrived."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def write(self, value):
+        import time as _time
+
+        super().write(value)
+        self.lines.append((_time.monotonic(), value))
+
+
+def test_routed_lifecycle_command_streams_the_runtime_hosts_steps_live(monkeypatch, tmp_path):
+    import time as _time
+
+    _root, environment = _native_install(tmp_path, profile="deploy", host="pi.example")
     calls = []
-    snapshots = [{"daemon": "absent"}, _snapshot(False), _snapshot(False), _snapshot(True)]
-    monkeypatch.setattr(
-        runtime_routing.subprocess, "run", _lifecycle_run(calls, snapshots)
-    )
-    code, stdout, stderr = _start(environment)
-    assert code == 0, stdout + stderr
+    _route_lifecycle(monkeypatch, calls, stderr_lines=[
+        "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n", *STEP_LINES,
+    ])
+    stdout, stderr = _Output(), _TimedOutput()
+    started = _time.monotonic()
+    code = main(["system", "start", "--confirm", "--non-interactive"], stdout=stdout, stderr=stderr,
+                environment=environment)
+    assert code == 0, stdout.value + stderr.value
     assert (
-        "Waiting for iii@pi.example (opti_track as provisioned there; stored host) "
-        "to start the runtime:" in stderr
+        "iii@pi.example (opti_track as provisioned there; stored host): start the runtime; "
+        "its steps follow as they happen:" in stderr.value
     )
-    assert "progress follows" not in stderr
-    assert "system daemon not running yet" in stderr
-    assert "system daemon answering" in stderr
-    assert "nodes active: maneuver_controller, tf (2 of 2 active)" in stderr
-    assert "opti_track_pose_relay: running, not ready yet (no fresh pose yet)" in stderr
-    assert "opti_track_pose_relay: ready" in stderr
-    assert "all nodes and services ready; waiting for the command to return" in stderr
-    assert "] finished" in stderr
-    # The command's own result is unchanged.
-    assert "System start complete." in stdout
-    assert stdout.rstrip().splitlines()[-1].startswith("Result: OK \u2014 iii system start")
-    probes = [c for c in calls if "runtime_status" in c[0][-1]]
-    assert probes and all(
-        kwargs["timeout"] == runtime_routing.PROGRESS_PROBE_TIMEOUT_SEC
-        for _command, kwargs in probes
-    )
-    assert all(c[0][:2] == ["ssh", "-T"] for c in probes)
+    for line in STEP_LINES:
+        assert stderr.value.count(line) == 1, line  # live, and not again at the end
+    assert "setlocale" not in stderr.value
+    # Live: the first step arrived well before the command ended.
+    first = next(at for at, value in stderr.lines if "Configuration server" in value)
+    last = next(at for at, value in stderr.lines if "succeeded" in value)
+    assert first - started < last - started
+    assert last - first >= 0.15
+    # No status polling over a second connection (its 2 s timeout printed
+    # "runtime status unavailable" during every boot).
+    assert all("runtime_status" not in " ".join(command) for command, _kwargs in calls)
+    assert "runtime status unavailable" not in stderr.value
+    assert "System start complete." in stdout.value
+    assert stdout.value.rstrip().splitlines()[-1].startswith("Result: OK \u2014 iii system start")
 
 
-def test_routed_lifecycle_heartbeat_names_what_start_waits_for(monkeypatch, tmp_path):
-    _root, environment = _native_install(
-        tmp_path, profile="deploy", host="pi.example"
-    )
-    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
-    monkeypatch.setattr(runtime_routing, "PROGRESS_HEARTBEAT_SEC", 0.05)
+def test_routed_lifecycle_json_output_does_not_stream(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, profile="deploy", host="pi.example")
     calls = []
-    monkeypatch.setattr(
-        runtime_routing.subprocess,
-        "run",
-        _lifecycle_run(calls, [_snapshot(False)], command_seconds=0.3),
-    )
-    code, _stdout, stderr = _start(environment)
-    assert code == 0
-    assert (
-        "still waiting on opti_track_pose_relay: "
-        "running, not ready yet (no fresh pose yet)" in stderr
-    )
 
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if len(calls) == 1:
+            return _completed(command, stdout=_identity("opti_track"))
+        return _completed(command, stdout="{}")
 
-def test_routed_lifecycle_json_output_does_not_poll(monkeypatch, tmp_path):
-    _root, environment = _native_install(
-        tmp_path, profile="deploy", host="pi.example"
-    )
-    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
-    calls = []
-    monkeypatch.setattr(
-        runtime_routing.subprocess, "run", _lifecycle_run(calls, [_snapshot(True)])
-    )
+    monkeypatch.setattr(runtime_routing.subprocess, "run", run)
+    monkeypatch.setattr(runtime_routing.subprocess, "Popen", lambda *a, **k: pytest.fail("streamed with --json"))
     code, _stdout, stderr = _start(environment, "--json")
     assert code == 0
-    assert not [c for c in calls if "runtime_status" in c[0][-1]]
-    assert "Waiting for" not in stderr
+    assert "steps follow" not in stderr
 
 
-def test_routed_lifecycle_progress_survives_an_unreadable_probe(monkeypatch, tmp_path):
-    _root, environment = _native_install(
-        tmp_path, profile="deploy", host="pi.example"
-    )
-    monkeypatch.setattr(runtime_routing, "PROGRESS_POLL_INTERVAL_SEC", 0.02)
+def test_a_routed_lifecycle_failure_shows_its_steps_once_and_fails(monkeypatch, tmp_path):
+    _root, environment = _native_install(tmp_path, profile="deploy", host="pi.example")
     calls = []
-    monkeypatch.setattr(
-        runtime_routing.subprocess,
-        "run",
-        _lifecycle_run(calls, [{"daemon": "error", "error": "socket refused"}], code=1),
-    )
+    failed = [
+        "Start (requested from cli):\n",
+        "  [  61.0 s] Start: tf - FAILED: activate failed: timed out\n",
+        "Start FAILED after 61.0 s: System start failed before all managed nodes reached ACTIVE.\n",
+    ]
+    _route_lifecycle(monkeypatch, calls, stderr_lines=failed, stdout="System start failed.\n", code=1)
     code, stdout, stderr = _start(environment)
     assert code == 30
-    assert "runtime status unavailable: socket refused" in stderr
+    for line in failed:
+        assert stderr.count(line) == 1
     assert "III_RUNTIME_ROUTE_FAILED" in stdout
     assert stdout.rstrip().splitlines()[-1].startswith("Result: FAILED \u2014 iii system start")
+
+
+def test_a_routed_lifecycle_command_is_still_bounded(monkeypatch, tmp_path):
+    _root, environment = _native_install(
+        tmp_path, profile="deploy", host="pi.example", III_RUNTIME_ROUTE_COMMAND_TIMEOUT_SEC="0.5"
+    )
+    calls = []
+    _route_lifecycle(monkeypatch, calls, stderr_lines=STEP_LINES[:2], hang=True)
+    code, stdout, stderr = _start(environment)
+    assert code != 0
+    assert "III_RUNTIME_ROUTE_TIMEOUT" in stdout
+    assert STEP_LINES[1] in stderr
 
 
 def test_routed_failure_without_output_names_the_reason_and_next_step(

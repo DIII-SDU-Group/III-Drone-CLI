@@ -68,18 +68,28 @@ class RuntimeApiClient:
         return cls(base_url=base_url, timeout_seconds=timeout)
 
     def command(
-        self, command_id: str, parameters: dict[str, Any] | None = None
+        self, command_id: str, parameters: dict[str, Any] | None = None, *, request_id: str | None = None
     ) -> dict[str, Any]:
+        """Run a runtime command; a lifecycle command's operation id is ``request_id``."""
         return self._request(
             "POST",
             "/cli/commands",
             {
-                "request_id": f"cli-{uuid4()}",
+                "request_id": request_id or f"cli-{uuid4()}",
                 "command_id": command_id,
                 "client_label": "remote-cli",
                 "parameters": parameters or {},
             },
         )
+
+    def lifecycle_progress(
+        self, operation_id: str | None = None, *, since: int = 0, wait_sec: float = 0.0
+    ) -> dict[str, Any]:
+        """The system daemon's lifecycle operation, step by step (a bounded long poll)."""
+        query = [("since", str(int(since))), ("wait_sec", f"{float(wait_sec):g}")]
+        if operation_id:
+            query.append(("operation_id", operation_id))
+        return self._request("GET", f"/cli/system/lifecycle?{urlencode(query)}")
 
     def identity(self) -> dict[str, Any]:
         """Return the remote runtime identity through its public endpoint."""
