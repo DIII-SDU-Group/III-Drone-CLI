@@ -437,6 +437,38 @@ def _print_degraded_entities(degraded: dict | None) -> None:
         print(f"  {key} ({capability}): {entry.get('reason', 'unknown reason')}")
 
 
+RECOVERY_STATE_LABELS = {
+    "pending": "RECOVERING",
+    "recovering": "RECOVERING (attempt running)",
+    "failed": "FAILED",
+    "ok": "recovered",
+}
+
+
+def _print_recovery(recovery: dict | None) -> None:
+    """Entities that went down on their own and the daemon's automatic recovery of each."""
+    if not recovery:
+        return
+    print("\nRecovery (entities that went down on their own; the daemon brings them back):")
+    for key, entry in sorted(recovery.items()):
+        state = entry.get("state", "unknown")
+        label = RECOVERY_STATE_LABELS.get(state, state)
+        line = f"  {key}: {label}"
+        if state == "pending" and entry.get("next_attempt"):
+            line += (f" - attempt {entry['next_attempt']} of {entry.get('max_attempts')} in "
+                     f"{entry.get('next_attempt_in_s')} s")
+        elif state in ("recovering", "failed"):
+            line += f" - attempt {entry.get('attempt')} of {entry.get('max_attempts')}"
+        elif state == "ok" and entry.get("recovered_s_ago") is not None:
+            line += f" {entry['recovered_s_ago']:.0f} s ago by attempt {entry.get('attempt')}"
+        print(line)
+        print(f"    why: {entry.get('reason') or 'unknown'}")
+        if entry.get("last_result") and state != "ok":
+            print(f"    last: {entry['last_result']}")
+        if state == "failed":
+            print(f"    restart it with: iii system restart --select-nodes {key}")
+
+
 def _service_text(service: dict) -> str:
     """A service's state, honestly: starting is not an error, exited is (lifecycle_text)."""
     from .lifecycle_progress import text
@@ -456,6 +488,12 @@ def _print_service_states(services: dict) -> None:
         print(line + ")")
         if detail:
             print(f"    {detail}")
+        if state.get("gave_up"):
+            print(f"    GAVE UP after {state.get('max_restarts')} automatic restarts in a row "
+                  f"(last: {state.get('last_failure')}); start it with: iii system service start {key}")
+        elif state.get("escalated"):
+            print(f"    ERROR: {state.get('consecutive_restarts')} automatic restarts in a row "
+                  f"(last: {state.get('last_failure')}); it keeps restarting")
 
 
 def _print_arming(arming: dict | None) -> None:
@@ -525,6 +563,7 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     print("\nManaged nodes:")
     for key, state in sorted(result["managed_nodes"].items()):
         print(f"  {key}: {state}")
+    _print_recovery(result.get("recovery"))
     _print_degraded_entities(result.get("degraded_entities"))
     services = result.get("services", {})
     boot = {key: state for key, state in services.items() if state.get("scope") == "boot"}
