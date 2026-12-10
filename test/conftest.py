@@ -100,6 +100,19 @@ def _host_names_resolve(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_system_daemon(monkeypatch, tmp_path):
+    """Never reach the real system daemon behind III_SYSTEM_DAEMON_SOCKET.
+
+    A devcontainer exports the socket of its running daemon; daemon stop and
+    restart ask that daemon first (lifecycle_check), so the result would depend
+    on whichever daemon happens to run there. Tests of the daemon client set
+    their own socket.
+    """
+
+    monkeypatch.setenv("III_SYSTEM_DAEMON_SOCKET", str(tmp_path / "no-system-daemon.sock"))
+
+
+@pytest.fixture(autouse=True)
 def _private_ground_control_pin(monkeypatch, tmp_path):
     """Never read or update the real ~/.config/iii-ground-control.env."""
 
