@@ -31,7 +31,7 @@ PID_GAINS = {
     "/control/maneuver_controller/cable_landing_line_pid_along_kd": 0.75,
 }
 STICK = "/mission/manual_stick_input_threshold"
-GRIPPER = "/payload/charger_gripper/gripper_command_interface"
+GRIPPER = "/payload/charger_gripper/command_interface"
 
 
 def tree_digest(directory: Path) -> dict[str, str]:
