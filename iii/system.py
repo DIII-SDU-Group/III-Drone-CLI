@@ -252,6 +252,28 @@ def _run_followed(args, client, method_name: str, *call_args, **call_kwargs):
         return _lifecycle_call(client, method_name, operation_id, *call_args, **call_kwargs)
 
 
+def _open_booted_layout(client, *, attach: bool) -> bool | None:
+    """Open the booted system's tmux layout when it is not running.
+
+    The boot creates it after the daemon answers; a boot whose answer this
+    client missed (it gave up, or was interrupted) left III running without
+    it. None: the daemon reports no booted system (or cannot tell); else
+    whether the layout runs (and, with ``attach``, the attach succeeded).
+    """
+    try:
+        snapshot = client.runtime_status()
+    except Exception:  # noqa: BLE001 - only a recovery
+        return None
+    spec = snapshot.get("tmux") if isinstance(snapshot, dict) else None
+    if not (isinstance(snapshot, dict) and snapshot.get("booted") and isinstance(spec, dict)):
+        return None
+    tmux_handler = TmuxHandler()
+    if tmux_handler.session_running(spec["session_name"]):
+        return tmux_handler.attach(spec["session_name"]) if attach else True
+    print("III is booted without its tmux session; opening it.")
+    return tmux_handler.start(spec, attach=attach)
+
+
 def _filter_args(parts: list[str]) -> list[str]:
     return [part for part in parts if part]
 
@@ -930,6 +952,8 @@ def boot(args):
         # failures, not CLI implementation errors. Preserve the exact reason in
         # both human and structured transcript output.
         print(str(exc))
+        # A boot that went on in the daemon still gets its layout.
+        _open_booted_layout(client, attach=False)
         exit(1)
     tmux_handler = TmuxHandler()
     session_spec = response["tmux"]
@@ -1038,7 +1062,12 @@ def attach(args):
         )
         exit(1)
 
-    success = TmuxHandler().attach(_session_name())
+    tmux_handler = TmuxHandler()
+    if not tmux_handler.session_running(_session_name()):
+        opened = _open_booted_layout(_local_client(), attach=True)
+        if opened is not None:
+            exit(0 if opened else 1)
+    success = tmux_handler.attach(_session_name())
     exit(0 if success else 1)
 
 

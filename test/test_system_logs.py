@@ -355,3 +355,64 @@ def test_daemon_logs_wraps_journalctl(monkeypatch):
 
     assert exc_info.value.code == 0
     assert calls == [["journalctl", "-u", "test-daemon.service", "-f"]]
+
+
+
+class _LayoutTmux:
+    """A tmux without a session until the layout is started."""
+
+    running: set = set()
+    started: list = []
+
+    def session_running(self, session_name):
+        return session_name in self.running
+
+    def start(self, session_spec, attach=False):
+        self.started.append((session_spec["session_name"], attach))
+        self.running.add(session_spec["session_name"])
+        return True
+
+    def attach(self, session_name):
+        return session_name in self.running
+
+
+def test_attach_opens_the_layout_of_a_booted_system_that_has_none(monkeypatch):
+    # Workstation 2026-12-10: the CLI gave up on a boot that then succeeded,
+    # never created the session, and attach had nothing to attach to.
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    _LayoutTmux.running, _LayoutTmux.started = set(), []
+
+    class _Client:
+        def runtime_status(self):
+            return {"booted": True, "tmux": {"session_name": "iii_sim", "windows": []}}
+
+    monkeypatch.setattr(system, "_local_client", lambda: _Client())
+    monkeypatch.setattr(system, "TmuxHandler", _LayoutTmux)
+    with pytest.raises(SystemExit) as exc_info:
+        system.attach(SimpleNamespace())
+    assert exc_info.value.code == 0
+    assert _LayoutTmux.started == [("iii_sim", True)]
+
+
+def test_a_boot_whose_answer_was_missed_still_gets_its_layout(monkeypatch):
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    _LayoutTmux.running, _LayoutTmux.started = set(), []
+    monkeypatch.setattr(system, "_px4_baseline_gate", lambda profile: None)
+    monkeypatch.setattr(system, "_sim_mission_catalog_preflight",
+                        lambda: {"rebuilt": False, "catalog_hash": "sha256:x"})
+
+    class _Client:
+        def boot(self, profile, **kwargs):
+            raise RuntimeError("System daemon command 'boot' made no progress for 240.0s")
+
+        def runtime_status(self):
+            return {"booted": True, "tmux": {"session_name": "iii_sim", "windows": []}}
+
+    monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
+    monkeypatch.setattr(system, "TmuxHandler", _LayoutTmux)
+    with pytest.raises(SystemExit) as exc_info:
+        system.boot(SimpleNamespace(attach=False, profile="sim"))
+    assert exc_info.value.code == 1
+    assert _LayoutTmux.started == [("iii_sim", False)]
