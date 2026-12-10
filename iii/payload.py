@@ -128,10 +128,11 @@ class RosPayloadClient:
         self.node = Node(f"iii_cli_payload_{os.getpid()}")
 
     def _interfaces(self) -> Any:
+        # The charger/gripper driver's interfaces (src/magnetic-charger-gripper-ros2).
         try:
-            from iii_drone_interfaces import srv
+            from magnetic_charger_gripper_interfaces import srv
         except ImportError as exc:
-            raise PayloadUnavailable(f"iii_drone_interfaces is not available here: {exc}") from exc
+            raise PayloadUnavailable(f"magnetic_charger_gripper_interfaces is not available here: {exc}") from exc
         return srv
 
     def _call(self, service_type: Any, name: str, request: Any, timeout: float) -> Any:
@@ -169,7 +170,7 @@ class RosPayloadClient:
         phrase = getattr(getattr(service, "Request", None), "CONFIRMATION", None)
         if not isinstance(phrase, str) or not phrase:
             raise PayloadUnavailable(
-                "this workspace's iii_drone_interfaces has no GripperBenchOpen service; build and "
+                "this workspace's magnetic_charger_gripper_interfaces has no GripperBenchOpen service; build and "
                 "deploy the interfaces that define it"
             )
         return phrase
