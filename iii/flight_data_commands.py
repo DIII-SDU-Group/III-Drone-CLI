@@ -1539,10 +1539,17 @@ def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -
     spans: list[tuple[float, float, str]] = []
     topics: set[str] = set()
     messages = 0
+    recording: list[str] = []
     for bag in bags:
         try:
             info = _bag_info(bag)
         except (OSError, ValueError, TypeError, yaml.YAMLError):
+            # The open flight's last bag is still being recorded: the recorder writes its
+            # metadata.yaml when it stops. Only data so far tells whether it records.
+            if flight.open and bag == bags[-1] and any(
+                    f.suffix in (".mcap", ".db3") and f.stat().st_size > 0 for f in bag.iterdir() if f.is_file()):
+                recording.append(bag.name)
+                continue
             problems.append(f"{bag.name} has no readable metadata.yaml")
             continue
         files = list(info.get("relative_file_paths") or [])
@@ -1587,12 +1594,14 @@ def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -
             problems.append(f"no messages on {', '.join(absent[:4])}" + (f" and {len(absent) - 4} more"
                                                                           if len(absent) > 4 else ""))
     text += f", {_plural(len(bags), 'bag')}"
+    if recording:
+        text += f" ({', '.join(recording)} recording: the open flight)"
     if problems:
         return False, text + "; " + "; ".join(problems)
     return True, text + ", readable"
 
 
-def logs_report(here: Path) -> tuple[bool, str]:
+def logs_report(here: Path, *, open_flight: bool = False) -> tuple[bool, str]:
     logs = here / "logs"
     nodes = sorted(p.parent.name for p in logs.glob("*/output.log")
                    if p.parent.name != "journal" and p.stat().st_size > 0) if logs.is_dir() else []
@@ -1600,9 +1609,12 @@ def logs_report(here: Path) -> tuple[bool, str]:
     problems = []
     if not nodes:
         problems.append("no node output")
-    if not journal:
+    # The journal is copied when the flight closes.
+    if not journal and not open_flight:
         problems.append("no journal copy")
-    text = f"{_plural(len(nodes), 'node log')}, " + (f"journal ({', '.join(journal)})" if journal else "no journal")
+    text = f"{_plural(len(nodes), 'node log')}, " + (
+        f"journal ({', '.join(journal)})" if journal else
+        "journal copied when the flight closes" if open_flight else "no journal")
     return (False, text + "; " + "; ".join(problems)) if problems else (True, text)
 
 
@@ -1705,7 +1717,7 @@ def flight_report(flight: Flight, here: Path, topics_listed: list[str] | None,
     lines: list[ReportLine] = []
     if not flight.pseudo:
         lines.append(ReportLine(label, "rosbag", *rosbag_report(flight, here, topics_listed)))
-        lines.append(ReportLine(label, "III logs", *logs_report(here)))
+        lines.append(ReportLine(label, "III logs", *logs_report(here, open_flight=flight.open)))
     lines += [ReportLine(label, "PX4 log", ok, text) for ok, text in px4_report(flight, here, skipped)]
     if not flight.pseudo:
         lines += record_report(label, here, open_flight=flight.open)

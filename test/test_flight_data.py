@@ -813,6 +813,32 @@ def test_the_report_warns_about_cut_off_missing_and_on_px4(tmp_path):
     assert "rosbag has no readable metadata.yaml" in text
 
 
+def test_the_open_flight_is_judged_on_what_exists_so_far(tmp_path):
+    """Its bag has no metadata.yaml until the recorder stops, its journal is copied at the close:
+    neither is a warning while it records (w7-final 10.1), both are once it has closed."""
+    import dataclasses
+
+    closed = _complete_flight(tmp_path, "2026-12-02_10-00-00Z")
+    here = tmp_path / closed.path
+    (here / "rosbag" / "metadata.yaml").unlink()
+    for path in (here / "logs" / "journal").iterdir():
+        path.unlink()
+    open_flight = dataclasses.replace(closed, open=True)
+    ok, text = fdc.rosbag_report(open_flight, here, None)
+    assert ok and "rosbag recording: the open flight" in text, text
+    ok, text = fdc.logs_report(here, open_flight=True)
+    assert ok and "journal copied when the flight closes" in text, text
+    # Closed, the same record is incomplete.
+    ok, text = fdc.rosbag_report(closed, here, None)
+    assert not ok and "rosbag has no readable metadata.yaml" in text
+    ok, text = fdc.logs_report(here)
+    assert not ok and "no journal copy" in text
+    # An open flight whose bag holds no data yet is not recording.
+    (here / "rosbag" / "rosbag_0.mcap").write_bytes(b"")
+    ok, text = fdc.rosbag_report(open_flight, here, None)
+    assert not ok and "no readable metadata.yaml" in text
+
+
 def parse_start(flight):
     return fdc.parse_time(flight.meta["started_at"]).timestamp()
 
