@@ -3,6 +3,7 @@ from setuptools import setup, find_packages
 setup(
     name="iii",
     version="0.2.0",
+    license="MIT",
     packages=find_packages(),
     package_data={"iii": ["schemas/*.json"]},
     install_requires=[

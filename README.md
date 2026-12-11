@@ -316,3 +316,7 @@ profile provisioned on the Pi unless `--profile` selects one; for real and
 OptiTrack it also requires a `/fmu/out/vehicle_status_v1` sample in the
 provisioned ROS domain. Explicit PX4 firmware and parameter changes stay in
 PX4 and QGroundControl tooling.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
