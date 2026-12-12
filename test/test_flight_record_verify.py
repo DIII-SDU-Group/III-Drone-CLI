@@ -25,7 +25,8 @@ def test_verify_passes_a_complete_record(monkeypatch, tmp_path):
     result = fdc.verify(_args(tmp_path, name="latest"))
     assert result.outcome is Outcome.SUCCESS, result.render_human()
     human = result.render_human()
-    for part in ("software", "parameters", "PX4 parameters", "bag definitions", "missions", "resources", "logs"):
+    for part in ("software", "parameters", "PX4 parameters", "bag definitions", "missions", "resources", "logs",
+                 "runtime"):
         assert f"    {part}" in human
 
 

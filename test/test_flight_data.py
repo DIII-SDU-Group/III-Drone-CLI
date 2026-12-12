@@ -582,7 +582,11 @@ def _complete_record(here, meta, start):
 
     meta["profile"] = "opti_track"
     meta["software"] = {"source": "deploy_stamp", "summary": "abc1234 on main"}
+    meta["runtime"] = {"daemon": {"pid": 9, "started_at": meta["started_at"]}, "setup_drift": {"state": "current"},
+                       "environment": {"ROS_DOMAIN_ID": "0"}, "log_levels": {}, "log_level_default": "info"}
     (here / "flight.yaml").write_text(json.dumps(meta))
+    (here / "processes.jsonl").write_text(json.dumps(
+        {"name": "mission_executor", "pid": 1, "argv": ["ros2", "run", "iii_drone_mission", "mission_executor"]}) + "\n")
     (here / "parameters").mkdir()
     (here / "parameters" / "active.yaml").write_text(json.dumps({
         "values": {"/a": 1}, "parameter_count": 1, "parameter_set": "tracked/default.yaml",
