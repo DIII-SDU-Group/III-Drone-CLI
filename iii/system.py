@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
 import time
 from typing import TYPE_CHECKING
+from urllib.request import urlopen
 
 from .runtime_api_client import RuntimeApiClient, RuntimeApiError
 from .tmux_handler import TmuxHandler
@@ -570,7 +572,191 @@ def _autoboot_line(autoboot: dict | None) -> str | None:
     return f"Auto-boot: {switch} - {detail}"
 
 
-def _print_status_result(result: dict, runtime: dict | None = None) -> None:
+# Setup drift (docs/supervision-and-process-management.md, "Setup drift"): the
+# system daemon and the Runtime API keep the environment and the Python code
+# they started with, and every process the daemon launches inherits that
+# environment. Both report whether the setup files and their code on disk
+# still match their start. A local `iii system boot` on a development host
+# restarts a drifted one while III is down; on a provisioned Pi it is reported.
+SETUP_DRIFT_RESTART_TIMEOUT_S = 30.0
+SETUP_DRIFT_NAMES = 5
+RUNTIME_API_SERVICE_DEFAULT = "iii-runtime-api.service"
+
+
+def _drifted(drift) -> bool:
+    return isinstance(drift, dict) and drift.get("state") == "changed"
+
+
+def _setup_drift_line(drift, process: str = "System daemon") -> str | None:
+    """One line on a process whose setup or code changed since it started, or None."""
+    if not _drifted(drift):
+        return None
+    changed = [str(name) for name in drift.get("changed") or []]
+    names = ", ".join(changed[:SETUP_DRIFT_NAMES])
+    if len(changed) > SETUP_DRIFT_NAMES:
+        names += f" and {len(changed) - SETUP_DRIFT_NAMES} more"
+    line = (f"{process} setup: STALE - started {drift.get('started_at') or 'earlier'}; changed since: "
+            f"{names or 'unknown inputs'}. It still runs the old environment and code")
+    if process == "System daemon":
+        line += ", and so does every process it starts"
+    ports = ((drift.get("environment") or {}).get("debug_ports")) or []
+    if ports:
+        line += f" ({len(ports)} *_DEBUG_PORT variables: Python debugger listeners)"
+    return line + "."
+
+
+def _setup_drift_hint(*, provisioned: bool, booted: bool, process: str = "system daemon") -> str:
+    if provisioned:
+        command = ('"iii system daemon restart"' if process == "system daemon"
+                   else '"iii api restart"')
+        return (f"Restart the {process} while the aircraft is disarmed on the ground: {command} "
+                "(iii deploy dev and iii host provision restart it too).")
+    if booted:
+        return (f'III is booted: "iii system shutdown", then "iii system boot" restarts the {process} '
+                "before booting.")
+    return f'"iii system boot" restarts the {process} before booting.'
+
+
+def _daemon_ping(client) -> dict | None:
+    """The daemon's ``ping`` answer (booted, auto-boot, setup drift), or None."""
+    try:
+        result = client._request({"command": "ping"}, timeout_sec=5.0)
+    except Exception:  # noqa: BLE001  # silent: no answer, nothing to compare
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _runtime_api_service() -> str:
+    return os.environ.get("III_RUNTIME_API_SERVICE", RUNTIME_API_SERVICE_DEFAULT)
+
+
+def _runtime_api_health(timeout: float = 2.0) -> dict | None:
+    """This host's Runtime API ``/health`` (with its setup drift), or None when it does not answer."""
+    port = os.environ.get("III_RUNTIME_API_PORT", "8765")
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):  # silent: no Runtime API on this host, nothing to compare
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _wait_until(probe, timeout_s: float):
+    """``probe()`` until it returns something, for at most ``timeout_s``; its last answer."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        answer = probe()
+        if answer is not None or time.monotonic() >= deadline:
+            return answer
+        time.sleep(0.5)
+
+
+def _restart_unit(service: str) -> bool:
+    completed = subprocess.run(_systemctl_command("restart", service), check=False)
+    if completed.returncode != 0:
+        print(f"Restarting {service} failed (exit status {completed.returncode}).")
+        return False
+    return True
+
+
+def _refresh_drifted_daemon(client) -> dict | None:
+    """Restart an idle system daemon whose setup drifted; its new ``ping``, or exit 1."""
+    refusal = _daemon_stop_refusal("daemon_restart", force=False)
+    if refusal is not None:
+        print(refusal)
+        exit(1)
+    print("Restarting the system daemon (III is down) so it takes the current setup ...", flush=True)
+    if not _restart_unit(_systemd_service_name()):
+        print('Restart it: "iii system daemon restart", then "iii system boot".')
+        exit(1)
+    ping = _wait_until(lambda: _daemon_ping(client), SETUP_DRIFT_RESTART_TIMEOUT_S)
+    if ping is None:
+        print(f"The system daemon did not answer within {SETUP_DRIFT_RESTART_TIMEOUT_S:.0f} s of its restart.")
+        exit(1)
+    if _drifted(ping.get("setup_drift")):
+        # A file that changed again meanwhile: booting beats a restart loop.
+        print(_setup_drift_line(ping["setup_drift"]))
+        print("Still stale after the restart (a setup file or the code changed meanwhile); booting anyway.")
+    else:
+        print("System daemon restarted with the current setup.")
+    return ping
+
+
+def _refresh_drifted_runtime_api(*, provisioned: bool, booted: bool) -> None:
+    """Restart this host's Runtime API before a local boot when its setup drifted (development hosts)."""
+    health = _runtime_api_health()
+    drift = (health or {}).get("setup_drift")
+    if not _drifted(drift):
+        return
+    print(_setup_drift_line(drift, "Runtime API"))
+    if provisioned or booted:
+        print(_setup_drift_hint(provisioned=provisioned, booted=booted, process="Runtime API"))
+        return
+    print("Restarting the Runtime API so it takes the current setup ...", flush=True)
+    if not _restart_unit(_runtime_api_service()):
+        print('Restart it: "iii api restart".')
+        return
+    health = _wait_until(_runtime_api_health, SETUP_DRIFT_RESTART_TIMEOUT_S)
+    if health is None:
+        print(f"The Runtime API did not answer within {SETUP_DRIFT_RESTART_TIMEOUT_S:.0f} s of its restart.")
+    elif _drifted(health.get("setup_drift")):
+        print("The Runtime API is still stale after the restart (a setup file or the code changed meanwhile).")
+    else:
+        print("Runtime API restarted with the current setup.")
+
+
+def _refresh_stale_setup(client) -> None:
+    """Before a local boot: the system daemon and the Runtime API take the current setup.
+
+    On a development host (no provisioned profile) a drifted daemon is
+    restarted while III is down: nothing runs on it then, and the boot that
+    follows launches every process from the restarted daemon. A booted daemon
+    is left alone (the boot does nothing on it) and a provisioned Pi's is
+    only reported: deploy and provision restart it there.
+    """
+    ping = _daemon_ping(client)
+    if ping is None:
+        return
+    provisioned = bool((ping.get("autoboot") or {}).get("provisioned_profile"))
+    booted = bool(ping.get("booted"))
+    drift = ping.get("setup_drift")
+    if _drifted(drift):
+        print(_setup_drift_line(drift))
+        if provisioned or booted:
+            print(_setup_drift_hint(provisioned=provisioned, booted=booted))
+        else:
+            ping = _refresh_drifted_daemon(client)
+            booted = bool(ping.get("booted"))
+    _refresh_drifted_runtime_api(provisioned=provisioned, booted=booted)
+
+
+def _warn_setup_drift(client) -> None:
+    """Before a local start: say so when the daemon the stack starts from runs a stale setup."""
+    ping = _daemon_ping(client)
+    line = _setup_drift_line((ping or {}).get("setup_drift"))
+    if line:
+        print(line)
+        print(_setup_drift_hint(provisioned=bool((ping.get("autoboot") or {}).get("provisioned_profile")),
+                                booted=bool(ping.get("booted"))))
+
+
+def _print_setup_drift(result: dict, runtime_api: dict | None = None) -> None:
+    """The daemon's and this host's Runtime API's setup drift, and the daemon's debugger ports."""
+    provisioned = bool((result.get("autoboot") or {}).get("provisioned_profile"))
+    booted = bool(result.get("booted"))
+    daemon_drift = result.get("setup_drift")
+    for process, drift in (("System daemon", daemon_drift), ("Runtime API", (runtime_api or {}).get("setup_drift"))):
+        line = _setup_drift_line(drift, process)
+        if line:
+            print(line)
+            print("  " + _setup_drift_hint(provisioned=provisioned, booted=booted,
+                                           process="system daemon" if process == "System daemon" else process))
+    ports = ((daemon_drift or {}).get("environment") or {}).get("debug_ports") if isinstance(daemon_drift, dict) else None
+    if ports and not _drifted(daemon_drift):
+        print(f"Python debugger listeners: on ({len(ports)} *_DEBUG_PORT variables, III_PYTHON_DEBUG=1).")
+
+
+def _print_status_result(result: dict, runtime: dict | None = None, runtime_api: dict | None = None) -> None:
     print(f"Booted: {result['booted']}")
     print(f"Profile: {result.get('profile')}")
     autoboot = _autoboot_line(result.get("autoboot"))
@@ -579,6 +765,7 @@ def _print_status_result(result: dict, runtime: dict | None = None) -> None:
     software = _software_line(result.get("software"))
     if software:
         print(software)
+    _print_setup_drift(result, runtime_api)
     from .lifecycle_progress import text as lifecycle_text
 
     operation = lifecycle_text.operation_status_line(result.get("lifecycle_operation"))
@@ -647,6 +834,7 @@ def start(args):
     if not client.ping():
         print('System daemon not running. Use "iii system boot" first.')
         exit(1)
+    _warn_setup_drift(client)
     _px4_baseline_gate(_profile_name())
     target = "configured" if args.skip_activate else "active"
     print(
@@ -838,7 +1026,7 @@ def status(args):
 
     while True:
         result = client.status()
-        _print_status_result(result)
+        _print_status_result(result, runtime_api=_runtime_api_health(timeout=1.0))
         if not args.watch:
             exit(0)
         time.sleep(1.0)
@@ -945,6 +1133,7 @@ def boot(args):
 
     _px4_baseline_gate(profile)
     client = _ensure_local_daemon()
+    _refresh_stale_setup(client)
     try:
         response = _run_followed(args, client, "boot", profile)
     except RuntimeError as exc:
