@@ -101,8 +101,27 @@ def test_boot_leaves_a_current_daemon_alone(monkeypatch, boot_env):
     assert daemon.events == [("boot", "sim")]
 
 
-def test_an_older_daemon_without_setup_drift_boots_as_before(monkeypatch, boot_env):
-    daemon = _Daemon([{"booted": False}])
+def test_a_daemon_from_before_the_check_is_restarted_once_on_a_development_host(monkeypatch, capsys, boot_env):
+    """int1, 2026-12-12: a daemon from 12-11 20:40 still handed out 6 *_DEBUG_PORT variables."""
+    daemon = _Daemon([{"booted": False}, {"booted": False, "setup_drift": CURRENT}])
+    assert _boot(monkeypatch, daemon) == 0
+    assert boot_env == ["iii-system-daemon.service"]
+    out = capsys.readouterr().out
+    assert "System daemon setup: STALE - it runs code from before the setup drift check" in out
+    assert "System daemon restarted with the current setup." in out
+
+
+def test_a_runtime_api_from_before_the_check_is_restarted_on_a_development_host(monkeypatch, capsys, boot_env):
+    answers = [{"api": "up"}, {"api": "up", "setup_drift": CURRENT}]
+    monkeypatch.setattr(system, "_runtime_api_health", lambda timeout=2.0: answers.pop(0))
+    daemon = _Daemon([{"booted": False, "setup_drift": CURRENT}])
+    assert _boot(monkeypatch, daemon) == 0
+    assert boot_env == ["iii-runtime-api.service"]
+    assert "Runtime API restarted with the current setup." in capsys.readouterr().out
+
+
+def test_an_unknown_drift_is_not_a_reason_to_restart(monkeypatch, boot_env):
+    daemon = _Daemon([{"booted": False, "setup_drift": {"state": "unknown", "detail": "fingerprint failed"}}])
     assert _boot(monkeypatch, daemon) == 0
     assert boot_env == []
 
