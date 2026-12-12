@@ -1447,8 +1447,12 @@ def _daemon_stop_refusal(operation: str, *, force: bool) -> str | None:
     client = _local_client()
     if not client.socket_path.exists():
         return None
+    from .lifecycle_progress import new_operation_id
+
     try:
-        client.lifecycle_check(operation, force=force)
+        # Announced: the daemon logs who asks for its stop and the flight it
+        # closes names them (docs/flight-data.md "Requests").
+        client.lifecycle_check(operation, force=force, announce=True, operation_id=new_operation_id())
     except ConnectionRefusedError:
         return None
     except RuntimeError as exc:

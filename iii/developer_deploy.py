@@ -1307,6 +1307,8 @@ def _deploy(args: argparse.Namespace, state: dict[str, Any]) -> CommandResult:
     if True:
         restart_command = (
             "set -e; "
+            # Who restarts the daemon, in its log and the flight it closes.
+            f"{runtime_boot.announce_command('deploy')}; "
             f"sudo install -m 0644 {shlex.quote(remote_workspace)}/deployment/systemd/iii-px4-link.service "
             "/etc/systemd/system/iii-px4-link.service; "
             f"sudo install -m 0644 {shlex.quote(remote_workspace)}/deployment/systemd/iii-system-daemon.service "

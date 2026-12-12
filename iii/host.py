@@ -596,6 +596,20 @@ def _reset_mission_selection(
             "stdout": completed.stdout, "stderr": completed.stderr}
 
 
+def _announce_restart(args: argparse.Namespace, target: str) -> dict[str, Any]:
+    """Tell the Pi's daemon that provisioning restarts it; never fails the provisioning."""
+
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+               *host_resolution.ssh_options(args.host), target,
+               runtime_boot.announce_command("provision", window_s=runtime_boot.PROVISION_ANNOUNCE_WINDOW_S)]
+    try:
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
+    except Exception as exc:  # noqa: BLE001 - an announcement never fails the provisioning
+        return {"command": command, "returncode": 255, "stdout": "", "stderr": f"not announced: {exc}"}
+    return {"command": command, "returncode": completed.returncode,
+            "stdout": completed.stdout, "stderr": completed.stderr}
+
+
 def _boot_wait(args: argparse.Namespace, target: str) -> tuple[runtime_boot.BootReport | None, bool]:
     """Wait for the restarted daemon's auto-boot: (report, whether III failed to boot)."""
 
@@ -764,6 +778,11 @@ def provision(args: argparse.Namespace) -> CommandResult:
             gate=gate,
             mission_selection=selection_reset,
         )
+
+    if not dry_run:
+        # Who restarts the daemon (the playbook does, minutes later): in its
+        # log and the flight it closes (docs/flight-data.md "Requests").
+        _announce_restart(args, target)
 
     result: dict[str, Any] | None = None
     lease_note = lease.note() if lease is not None else None

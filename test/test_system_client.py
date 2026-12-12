@@ -1,4 +1,5 @@
 import json
+import os
 import socketserver
 import threading
 from types import SimpleNamespace
@@ -27,7 +28,10 @@ def test_daemon_client_request_round_trip(tmp_path, monkeypatch):
         result = client._request({"command": "status"})
         assert result["echo"] == {"command": "status", "daemon_timeout_sec": client.request_timeout_sec}
         assert client.ping()
-        assert client.service_start("micro_ros_agent")["echo"] == {
+        echo = client.service_start("micro_ros_agent")["echo"]
+        # A state-changing request names this process (docs/flight-data.md "Requests").
+        assert echo.pop("requester")["pid"] == os.getpid()
+        assert echo == {
             "command": "service_start",
             "service_id": "micro_ros_agent",
             "daemon_timeout_sec": client.request_timeout_sec,

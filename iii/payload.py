@@ -57,6 +57,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import time
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from .result import CommandResult, Finding, NextAction, Outcome
@@ -593,6 +594,16 @@ def _unavailable(command: str, exc: Exception) -> CommandResult:
     )
 
 
+def _record(deps: Dependencies, action: str, outcome: str, **fields: Any) -> None:
+    """The gripper command, named to the system daemon for the flight record
+    (docs/flight-data.md "Requests"): the node's service has no caller identity."""
+    if deps.ros is not RosPayloadClient:
+        return  # a test's ROS stand-in: there is no aircraft to record for
+    from . import requester
+
+    requester.record(action, outcome, **fields)
+
+
 def _gripper_command(args: argparse.Namespace, command: str) -> CommandResult:
     deps = _deps(args)
     identity = f"iii payload gripper {command}"
@@ -600,12 +611,18 @@ def _gripper_command(args: argparse.Namespace, command: str) -> CommandResult:
         ros = deps.ros()
     except PayloadUnavailable as exc:
         return _unavailable(identity, exc)
+    operation_id = f"cli-gripper-{os.getpid()}-{int(time.time())}"
+    _record(deps, f"payload.gripper.{command}", "started", operation_id=operation_id)
     try:
         answer = ros.gripper_command(command)
     except PayloadUnavailable as exc:
+        _record(deps, f"payload.gripper.{command}", "failed", operation_id=operation_id, error=str(exc))
         return _unavailable(identity, exc)
     finally:
         ros.close()
+    _record(deps, f"payload.gripper.{command}", "succeeded" if answer.name == "SUCCESS" else "failed",
+            operation_id=operation_id,
+            error=None if answer.name == "SUCCESS" else f"{answer.name}: {answer.message or 'no reason given'}")
     payload = {"command": command, "response": answer.code, "response_name": answer.name, "message": answer.message}
     if answer.name == "SUCCESS":
         summary = (
@@ -879,10 +896,17 @@ def _bench_open(deps: Dependencies, ros: Any, requested_by: str) -> CommandResul
         ros.log_warning(banner)
     except Exception:  # noqa: BLE001 - the node logs the request itself
         pass
+    operation_id = f"cli-bench-{os.getpid()}-{int(time.time())}"
+    _record(deps, "payload.gripper.bench_open", "started", operation_id=operation_id,
+            arguments={"requested_by": requested_by})
     try:
         answer = ros.bench_open(phrase, requested_by)
     except PayloadUnavailable as exc:
+        _record(deps, "payload.gripper.bench_open", "failed", operation_id=operation_id, error=str(exc))
         return _unavailable(BENCH, exc)
+    _record(deps, "payload.gripper.bench_open", "succeeded" if answer.name == "SUCCESS" else "failed",
+            operation_id=operation_id,
+            error=None if answer.name == "SUCCESS" else f"{answer.name}: {answer.message or 'no reason given'}")
     payload.update({"response": answer.code, "response_name": answer.name, "message": answer.message})
     try:
         ros.log_warning(f"BENCH OVERRIDE result: {answer.name}" + (f": {answer.message}" if answer.message else ""))

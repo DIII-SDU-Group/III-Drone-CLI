@@ -261,6 +261,10 @@ class RuntimeApiClient:
     ) -> dict[str, Any]:
         data = None
         headers = {"Accept": "application/json"}
+        if method != "GET":
+            # Who asks (docs/flight-data.md "Requests"): the Runtime API logs it
+            # with its decision and passes it on to the system daemon.
+            headers.update(self._requester_header())
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -289,6 +293,15 @@ class RuntimeApiClient:
             raise RuntimeApiError(
                 f"Runtime API returned invalid JSON from {self.base_url}{path}"
             ) from exc
+
+    def _requester_header(self) -> dict[str, str]:
+        cached = getattr(self, "_requester_cache", None)
+        if cached is None:
+            from . import requester
+
+            cached = requester.header()
+            self._requester_cache = cached
+        return cached
 
     def _http_error_message(self, exc: HTTPError) -> str:
         try:

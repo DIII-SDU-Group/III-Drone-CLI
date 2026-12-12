@@ -392,8 +392,11 @@ def test_slot_profile_with_a_stored_wifi_client_provisions_without_wifi_options(
         run=_slot_probe_run("III_WIFI_SLOT_PRESENT\n", commands),
     )
     assert status == 0, result
-    assert [command[0] for command in commands] == ["ssh", "/usr/bin/ansible-playbook"]
-    assert not any("wifi" in argument for argument in commands[1])
+    # The slot probe, the announcement of the daemon restart (docs/flight-data.md
+    # "Requests"), the playbook.
+    assert [command[0] for command in commands] == ["ssh", "ssh", "/usr/bin/ansible-playbook"]
+    assert '"announce": true' in commands[1][-1] and '"kind": "provision"' in commands[1][-1]
+    assert not any("wifi" in argument for argument in commands[2])
 
 
 def test_provisioning_is_refused_when_the_vehicle_gate_fails(monkeypatch, tmp_path):

@@ -482,7 +482,8 @@ def deploy(args: argparse.Namespace) -> CommandResult:
                 _rsync(args, source_root / relative, f"{args.remote_workspace}/{MISSION_SOURCE}/{relative}")
             lease.forget()
             payload["arming_hold"] = lease.note()
-            restarted = _ssh(args, RESTART)
+            # Who restarts the daemon, in its log and the flight it closes.
+            restarted = _ssh(args, f"{runtime_boot.announce_command('deploy')}; {RESTART}")
             payload["restarted"] = restarted.returncode == 0
             if restarted.returncode:
                 return _result(

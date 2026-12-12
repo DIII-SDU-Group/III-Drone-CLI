@@ -88,6 +88,67 @@ if report["booted"] is not True and (auto.get("timed_out") or auto.get("state") 
 """.strip()
 
 
+_ANNOUNCE_SCRIPT = r"""
+import json, os, socket, sys
+request = json.loads(sys.argv[1])
+env = {}
+try:
+    with open("/etc/iii/runtime.env", encoding="utf-8") as stream:
+        for line in stream:
+            key, sep, value = line.strip().partition("=")
+            if sep:
+                env[key] = value.strip().strip("'\"")
+except OSError:
+    pass
+path = env.get("III_SYSTEM_DAEMON_SOCKET") or os.path.join(
+    env.get("III_SYSTEM_RUNTIME_DIR") or "/run/iii", "system_manager.sock")
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(5.0)
+        client.connect(path)
+        client.sendall((json.dumps(request) + "\n").encode("utf-8"))
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    reply = json.loads(data.decode("utf-8") or "{}")
+    print("daemon restart announced" if reply.get("ok") else "daemon restart announcement: " + str(reply.get("error")))
+except (OSError, ValueError) as exc:
+    print("daemon restart not announced (no daemon answered on " + path + "): " + str(exc))
+""".strip()
+# An announcement older than this names nobody when the daemon stops; Ansible
+# runs minutes before it restarts the daemon (more with --full).
+ANNOUNCE_WINDOW_S = 120.0
+PROVISION_ANNOUNCE_WINDOW_S = 1800.0
+
+
+def announce_command(kind: str, *, operation: str = "daemon_restart", window_s: float = ANNOUNCE_WINDOW_S,
+                     operation_id: str | None = None) -> str:
+    """The remote shell command that tells the Pi's daemon who restarts it next.
+
+    ``iii deploy dev``, ``iii deploy missions`` and ``iii host provision``
+    restart the daemon through systemd; announced first, the daemon logs the
+    requester (``kind``: ``deploy`` or ``provision``, this computer's user,
+    host, pid and command line) and the flight it closes names them
+    (docs/flight-data.md "Requests"). It never fails the deployment: a daemon
+    that does not answer is only reported.
+    """
+    import uuid
+
+    from . import requester
+
+    request: dict[str, Any] = {
+        "command": "lifecycle_check", "operation": operation, "announce": True, "force": True,
+        "window_s": float(window_s), "operation_id": operation_id or f"{kind}-{uuid.uuid4().hex[:12]}",
+    }
+    found = requester.this_process(kind)
+    if found:
+        request["requester"] = found
+    return f"python3 -c {shlex.quote(_ANNOUNCE_SCRIPT)} {shlex.quote(json.dumps(request))} || true"
+
+
 def wait_command(timeout_seconds: float = WAIT_SECONDS) -> str:
     """The remote shell command that waits for the auto-boot and prints its report."""
     return f"python3 -c {shlex.quote(_WAIT_SCRIPT)} {timeout_seconds:.0f}"

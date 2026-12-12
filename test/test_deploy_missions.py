@@ -93,7 +93,7 @@ def remote(monkeypatch, pi):
 
     def ssh(_args, script, *, capture_bytes=False):
         calls["ssh"].append(script)
-        if script == deploy_missions.RESTART:
+        if script.endswith(deploy_missions.RESTART):
             calls["restart"] += 1
             return subprocess.CompletedProcess(script, 0, "", "")
         if script == runtime_boot.wait_command():
@@ -320,7 +320,7 @@ def test_arming_is_held_from_the_gate_until_the_restart(pi, checkout, remote, mo
     original = deploy_missions._ssh
 
     def ssh(args, script, **kwargs):
-        if script == deploy_missions.RESTART:
+        if script.endswith(deploy_missions.RESTART):
             held.append([request["hold"] for request in arming_api.requests])
         return original(args, script, **kwargs)
 
