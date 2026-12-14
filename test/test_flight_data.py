@@ -1190,3 +1190,10 @@ def test_the_help_names_the_px4_log_options():
     args = parser.parse_args(["pull", "--px4-log", "latest-flown", "--px4-log", "12"])
     assert args.px4_log == ["latest-flown", "12"] and args.px4_log_tolerance == 60.0
     assert parser.parse_args(["px4-logs"]).limit == 20
+
+
+def test_a_cancelled_mission_start_is_an_instant():
+    note = fdc.event_note({"event": "mission_start_cancelled", "mission_id": "reach-charge-leave-experimental",
+                           "elapsed_s": 0.6, "px4_nav_state": 2, "px4_mode": "Position"})
+    assert note == ("mission", "start of reach-charge-leave-experimental cancelled: PX4 left the mission mode "
+                               "after 0.6 s of the hold (now Position); no mission started")
