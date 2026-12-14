@@ -844,6 +844,39 @@ def test_the_open_flight_is_judged_on_what_exists_so_far(tmp_path):
     assert not ok and "no readable metadata.yaml" in text
 
 
+def test_the_open_flight_recorded_by_the_boot_recording_is_not_a_warning(tmp_path):
+    """One recorder per boot (n1216): the open flight's bag folder stays empty while its data is
+    written in ``<profile>/.recording/<recording>/``, whose owner.json names the folder (W7 n1216 10.1)."""
+    import dataclasses
+    import json
+
+    closed = _complete_flight(tmp_path, "2026-12-02_10-00-00Z")
+    here = tmp_path / closed.path
+    bag = here / "rosbag"
+    for path in list(bag.iterdir()):
+        path.unlink()
+    open_flight = dataclasses.replace(closed, open=True)
+    profile_root = bag.parent.parent.parent
+    live = profile_root / ".recording" / "2026-12-02_09-00-00Z"
+    (live / "2026-12-02_09-00-00Z").mkdir(parents=True)
+    owner = {"recording": "2026-12-02_09-00-00Z", "target": str(bag.relative_to(profile_root))}
+    (live / "owner.json").write_text(json.dumps(owner))
+    # Named by owner.json, but no data yet: not recording.
+    ok, text = fdc.rosbag_report(open_flight, here, None)
+    assert not ok and "no readable metadata.yaml" in text, text
+    (live / "2026-12-02_09-00-00Z" / "2026-12-02_09-00-00Z_3.mcap").write_bytes(b"data")
+    ok, text = fdc.rosbag_report(open_flight, here, None)
+    assert ok and "rosbag recording: the open flight" in text, text
+    # A live recording naming another flight's folder does not count.
+    (live / "owner.json").write_text(json.dumps({**owner, "target": "2026-12-02/other/rosbag"}))
+    ok, text = fdc.rosbag_report(open_flight, here, None)
+    assert not ok and "no readable metadata.yaml" in text, text
+    # Closed, an empty bag folder is a warning whatever the live folder holds.
+    (live / "owner.json").write_text(json.dumps(owner))
+    ok, text = fdc.rosbag_report(closed, here, None)
+    assert not ok and "no readable metadata.yaml" in text, text
+
+
 def parse_start(flight):
     return fdc.parse_time(flight.meta["started_at"]).timestamp()
 

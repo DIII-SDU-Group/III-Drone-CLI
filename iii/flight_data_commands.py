@@ -1568,6 +1568,35 @@ def _bag_info(bag: Path) -> dict[str, Any]:
     return info
 
 
+def _storage_has_data(folder: Path) -> bool:
+    """A rosbag2 storage file with data directly in ``folder``."""
+    try:
+        return any(f.suffix in (".mcap", ".db3") and f.is_file() and f.stat().st_size > 0 for f in folder.iterdir())
+    except OSError:  # silent: unreadable folder; judged as holding no data
+        return False
+
+
+def _live_recording_has_data(bag: Path) -> bool:
+    """The boot's recording writes ``bag``'s data in ``<profile>/.recording/<recording>/`` (its
+    ``owner.json`` names the bag folder relative to the profile) until a split or the stop moves it in."""
+    profile_root = bag.parent.parent.parent
+    try:
+        folders = [d for d in (profile_root / ".recording").iterdir() if d.is_dir()]
+    except OSError:  # silent: no live recording here (a pulled copy, or none running)
+        return False
+    for folder in folders:
+        try:
+            owner = json.loads((folder / "owner.json").read_text(encoding="utf-8"))
+            if (profile_root / str(owner["target"])).resolve() != bag.resolve():
+                continue
+            if any(f.suffix in (".mcap", ".db3") and f.is_file() and f.stat().st_size > 0
+                   for f in folder.rglob("*")):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):  # silent: not this flight's recording
+            continue
+    return False
+
+
 def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -> tuple[bool, str]:
     meta = flight.meta
     bags = sorted((d for d in here.glob("rosbag*") if d.is_dir()), key=lambda d: (len(d.name), d.name))
@@ -1582,10 +1611,11 @@ def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -
         try:
             info = _bag_info(bag)
         except (OSError, ValueError, TypeError, yaml.YAMLError):
-            # The open flight's last bag is still being recorded: the recorder writes its
-            # metadata.yaml when it stops. Only data so far tells whether it records.
-            if flight.open and bag == bags[-1] and any(
-                    f.suffix in (".mcap", ".db3") and f.stat().st_size > 0 for f in bag.iterdir() if f.is_file()):
+            # The open flight's last bag is still being recorded: its metadata.yaml is written
+            # when the recording splits or stops. Only data so far tells whether it records:
+            # in the bag folder itself (`ros2 bag record`), or in the boot's live recording
+            # whose owner.json names this bag folder (docs/flight-data.md "Recording").
+            if flight.open and bag == bags[-1] and (_storage_has_data(bag) or _live_recording_has_data(bag)):
                 recording.append(bag.name)
                 continue
             problems.append(f"{bag.name} has no readable metadata.yaml")
