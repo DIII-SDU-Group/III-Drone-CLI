@@ -751,6 +751,10 @@ def event_note(event: dict[str, Any]) -> tuple[str, str] | None:
         return "rosbag", f"{event.get('bag') or 'rosbag'} dropped" + _reason(event)
     if name == "error":
         return "error", str(event.get("detail") or "")
+    if name == "mission_start_cancelled":
+        return "mission", (f"start of {event.get('mission_id') or 'the selected mission'} cancelled: PX4 left the "
+                           f"mission mode after {float(event.get('elapsed_s') or 0.0):.1f} s of the hold "
+                           f"(now {event.get('px4_mode') or 'unknown'}); no mission started")
     if name in ("system_request", "system_request_result"):
         return _request_note(name, event)
     return _record_note(name, event)
