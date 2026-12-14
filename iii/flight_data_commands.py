@@ -1659,15 +1659,19 @@ def logs_report(here: Path, *, open_flight: bool = False) -> tuple[bool, str]:
     nodes = sorted(p.parent.name for p in logs.glob("*/output.log")
                    if p.parent.name != "journal" and p.stat().st_size > 0) if logs.is_dir() else []
     journal = sorted(p.name for p in (logs / "journal").glob("*.log")) if (logs / "journal").is_dir() else []
+    # The copy creates the folder; it stays empty when the services logged
+    # nothing during the flight (a short one, e.g. cut by the operator).
+    quiet = not journal and (logs / "journal").is_dir()
     problems = []
     if not nodes:
         problems.append("no node output")
     # The journal is copied when the flight closes.
-    if not journal and not open_flight:
+    if not journal and not open_flight and not quiet:
         problems.append("no journal copy")
     text = f"{_plural(len(nodes), 'node log')}, " + (
         f"journal ({', '.join(journal)})" if journal else
-        "journal copied when the flight closes" if open_flight else "no journal")
+        "journal copied when the flight closes" if open_flight else
+        "journal copied (the services logged nothing during the flight)" if quiet else "no journal")
     return (False, text + "; " + "; ".join(problems)) if problems else (True, text)
 
 
