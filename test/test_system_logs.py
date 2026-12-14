@@ -113,7 +113,7 @@ def test_tail_file_follows_direct_log_path(monkeypatch, tmp_path):
     monkeypatch.setattr(system.subprocess, "run", fake_run)
 
     assert system._tail_file(log_file, follow=True) == 0
-    assert calls == [["tail", "-f", str(log_file)]]
+    assert calls == [["tail", "-F", str(log_file)]]
 
 
 def test_shutdown_treats_not_booted_daemon_as_success(monkeypatch, capsys):
@@ -253,12 +253,40 @@ def test_boot_replaces_stale_tmux_session_when_daemon_was_rebooted(monkeypatch):
 
     monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
     monkeypatch.setattr(system, "TmuxHandler", _Tmux)
+    monkeypatch.setattr(
+        system,
+        "_sim_mission_catalog_preflight",
+        lambda: {"rebuilt": False, "catalog_hash": "sha256:" + "a" * 64},
+    )
 
     with pytest.raises(SystemExit) as exc_info:
         system.boot(SimpleNamespace(attach=False))
 
     assert exc_info.value.code == 0
     assert events == [("kill", "iii_sim"), ("start", "iii_sim", False)]
+
+
+def test_boot_reports_daemon_policy_rejection_as_operator_failure(monkeypatch, capsys):
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    # The flight controller carries the profile's PX4 baseline.
+    monkeypatch.setattr(system, "_px4_baseline_gate", lambda profile: None)
+
+    class _Client:
+        def boot(self, profile):
+            assert profile == "opti_track"
+            raise RuntimeError(
+                "aircraft configuration is not receiver-reconciled; "
+                "runtime mutation is forbidden"
+            )
+
+    monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
+
+    with pytest.raises(SystemExit) as exc_info:
+        system.boot(SimpleNamespace(attach=False, profile="opti_track"))
+
+    assert exc_info.value.code == 1
+    assert "not receiver-reconciled" in capsys.readouterr().out
 
 
 def test_daemon_restart_wraps_systemctl(monkeypatch):
@@ -286,6 +314,27 @@ def test_daemon_restart_wraps_systemctl(monkeypatch):
     assert calls == [expected_command]
 
 
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_daemon_and_api_stop_and_restart_never_wait_for_the_cable(monkeypatch, action):
+    # Restarting onboard software is allowed while the aircraft hangs on the
+    # cable (the charger/gripper node adopts the board's state on start-up):
+    # nothing is read before systemctl runs.
+    import importlib.util
+
+    assert importlib.util.find_spec("iii.cable_hold_check") is None
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    monkeypatch.setenv("III_SYSTEMD_DAEMON_SERVICE", "test-daemon.service")
+    system = importlib.import_module("iii.system")
+    assert not hasattr(system, "_refuse_on_the_cable")
+    assert not hasattr(importlib.import_module("iii.api"), "_cable_hold_refusal")
+    calls = []
+    monkeypatch.setattr(system.subprocess, "run", lambda cmd, **_: calls.append(cmd) or SimpleNamespace(returncode=0))
+    with pytest.raises(SystemExit) as exc_info:
+        system.daemon(SimpleNamespace(daemon_action=action))
+    assert exc_info.value.code == 0
+    assert [command[-2:] for command in calls] == [[action, "test-daemon.service"]]
+
+
 def test_daemon_logs_wraps_journalctl(monkeypatch):
     monkeypatch.setenv("CLI_CONFIGURATION", "dev")
     monkeypatch.setenv("III_SYSTEMD_DAEMON_SERVICE", "test-daemon.service")
@@ -306,3 +355,64 @@ def test_daemon_logs_wraps_journalctl(monkeypatch):
 
     assert exc_info.value.code == 0
     assert calls == [["journalctl", "-u", "test-daemon.service", "-f"]]
+
+
+
+class _LayoutTmux:
+    """A tmux without a session until the layout is started."""
+
+    running: set = set()
+    started: list = []
+
+    def session_running(self, session_name):
+        return session_name in self.running
+
+    def start(self, session_spec, attach=False):
+        self.started.append((session_spec["session_name"], attach))
+        self.running.add(session_spec["session_name"])
+        return True
+
+    def attach(self, session_name):
+        return session_name in self.running
+
+
+def test_attach_opens_the_layout_of_a_booted_system_that_has_none(monkeypatch):
+    # Workstation 2026-12-10: the CLI gave up on a boot that then succeeded,
+    # never created the session, and attach had nothing to attach to.
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    _LayoutTmux.running, _LayoutTmux.started = set(), []
+
+    class _Client:
+        def runtime_status(self):
+            return {"booted": True, "tmux": {"session_name": "iii_sim", "windows": []}}
+
+    monkeypatch.setattr(system, "_local_client", lambda: _Client())
+    monkeypatch.setattr(system, "TmuxHandler", _LayoutTmux)
+    with pytest.raises(SystemExit) as exc_info:
+        system.attach(SimpleNamespace())
+    assert exc_info.value.code == 0
+    assert _LayoutTmux.started == [("iii_sim", True)]
+
+
+def test_a_boot_whose_answer_was_missed_still_gets_its_layout(monkeypatch):
+    monkeypatch.setenv("CLI_CONFIGURATION", "dev")
+    system = importlib.import_module("iii.system")
+    _LayoutTmux.running, _LayoutTmux.started = set(), []
+    monkeypatch.setattr(system, "_px4_baseline_gate", lambda profile: None)
+    monkeypatch.setattr(system, "_sim_mission_catalog_preflight",
+                        lambda: {"rebuilt": False, "catalog_hash": "sha256:x"})
+
+    class _Client:
+        def boot(self, profile, **kwargs):
+            raise RuntimeError("System daemon command 'boot' made no progress for 240.0s")
+
+        def runtime_status(self):
+            return {"booted": True, "tmux": {"session_name": "iii_sim", "windows": []}}
+
+    monkeypatch.setattr(system, "_ensure_local_daemon", lambda: _Client())
+    monkeypatch.setattr(system, "TmuxHandler", _LayoutTmux)
+    with pytest.raises(SystemExit) as exc_info:
+        system.boot(SimpleNamespace(attach=False, profile="sim"))
+    assert exc_info.value.code == 1
+    assert _LayoutTmux.started == [("iii_sim", False)]
