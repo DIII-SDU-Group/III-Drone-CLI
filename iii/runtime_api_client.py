@@ -133,6 +133,13 @@ class RuntimeApiClient:
             body["list"] = True
         return self._request("POST", "/cli/flight-data/px4-download", body)
 
+    def flight_data_cut(self, note: str | None = None) -> dict[str, Any]:
+        """Cut the open flight (``iii flight-data cut``): ``{"ok": true, "result": {"closed", "opened"}}``
+        or ``{"ok": false, "code", "error"}`` (refused while armed, in the air or during a mission)."""
+
+        body: dict[str, Any] = {"note": note} if note else {}
+        return self._request("POST", "/cli/flight-data/cut", body)
+
     def px4_parameter_baseline(self) -> dict[str, Any]:
         """Compare the flight controller's parameters with the profile's baseline."""
 

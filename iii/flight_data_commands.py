@@ -356,7 +356,16 @@ class Flight:
             return "-"
         if self.open:
             return "open"
-        return "closed" if self.ended else "cut off"
+        if self.ended:
+            return "closed"
+        if self.ended_by_power_off:
+            return "ended by power-off"
+        return "cut off (repaired)" if self.meta.get("cut_off_repaired") else "cut off"
+
+    @property
+    def ended_by_power_off(self) -> bool:
+        """Not flown and disarmed when the aircraft was switched off: nothing is missing (INFO)."""
+        return bool(self.meta.get("cut_off")) and self.meta.get("cut_off_kind") == "ended_by_power_off"
 
     @property
     def takeoffs(self) -> int:
@@ -1201,8 +1210,12 @@ def list_flights(args: argparse.Namespace) -> CommandResult:
         lines.append("'on PX4': the PX4 log is still on PX4's SD card; 'iii flight-data pull' downloads it.")
     if any(px4_state(e) == "missing" for f in shown for e in f.px4_logs):
         lines.append("'missing': PX4 no longer has the log (rotated away) and it was never pulled.")
-    if any(f.state == "cut off" for f in shown):
-        lines.append("'cut off': the flight never recorded its end (power loss, crash or daemon restart).")
+    if any(f.state.startswith("cut off") for f in shown):
+        lines.append("'cut off': the flight never recorded its end (power loss, crash or daemon restart); "
+                     "'(repaired)': its last bag file was closed at the next start.")
+    if any(f.state == "ended by power-off" for f in shown):
+        lines.append("'ended by power-off': not flown and disarmed when the aircraft was switched off; "
+                     "nothing is missing ('iii flight-data cut' closes a flight before switching off).")
     flown = [f for f in shown if f.flown and not f.pseudo]
     summary = (f"{_plural(len(flown), 'flown flight')} and {len([f for f in shown if not f.flown and not f.pseudo])} "
                f"not flown on {flight_data.where(args)}"
@@ -1596,15 +1609,26 @@ def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -
                 continue
     if spans and messages == 0:
         problems.append("no messages")
-    spans.sort()
+    # Bags recorded before a clock step keep the stale clock: rosbag.clock_offsets
+    # names the seconds to add (docs/flight-data.md "Flights"); the recording
+    # split at the step continues in the next bag, which is no restart.
+    offsets = dict(((meta.get("rosbag") or {}).get("clock_offsets") or {}))
+    spans = sorted((start + float(offsets.get(name) or 0.0), end + float(offsets.get(name) or 0.0), name)
+                   for start, end, name in spans)
     for (_, end, first), (start, _, second) in zip(spans, spans[1:]):
         if start - end > BAG_GAP_SECONDS:
             problems.append(f"gap of {_duration(start - end)} between {first} and {second}")
-    if len(bags) > 1:
+    restarts = len(bags) - 1 - sum(1 for name in offsets if name != bags[-1].name)
+    if restarts > 0:
         problems.append(f"{len(bags)} bags (the recorder restarted)")
-    if meta.get("cut_off") or (not meta.get("ended_at") and not flight.open):
-        problems.append("cut off (power loss, crash or daemon restart)")
-    elif spans and not meta.get("clock_corrected_seconds"):
+    corrected = bool(meta.get("clock_corrected_seconds")) and not offsets
+    note = ""
+    if flight.ended_by_power_off:
+        note = "ended by power-off (not flown, disarmed)"
+    elif meta.get("cut_off") or (not meta.get("ended_at") and not flight.open):
+        problems.append("cut off (repaired)" if meta.get("cut_off_repaired")
+                        else "cut off (power loss, crash or daemon restart)")
+    elif spans and not corrected:
         flight_start, flight_end = parse_time(meta.get("started_at")), parse_time(meta.get("ended_at"))
         if flight_start and spans[0][0] - flight_start.timestamp() > REPORT_EDGE_SECONDS:
             problems.append(f"starts {_duration(spans[0][0] - flight_start.timestamp())} after the flight")
@@ -1619,6 +1643,10 @@ def rosbag_report(flight: Flight, here: Path, topics_listed: list[str] | None) -
             problems.append(f"no messages on {', '.join(absent[:4])}" + (f" and {len(absent) - 4} more"
                                                                           if len(absent) > 4 else ""))
     text += f", {_plural(len(bags), 'bag')}"
+    if offsets:
+        text += f" ({', '.join(sorted(offsets))} re-dated by its clock offset)"
+    if note:
+        text += f", {note}"
     if recording:
         text += f" ({', '.join(recording)} recording: the open flight)"
     if problems:
@@ -1847,11 +1875,17 @@ def pull(args: argparse.Namespace, *, clock: Callable[[], float] = time.monotoni
         flights, _ = read_flights(args)
     except HostError as exc:
         return _unavailable("pull", args, exc)
+    cut_findings: list[Finding] = []
+    if offer_cut(args, flights, cut_findings):
+        try:  # the cut closed the newest flight: it is the one to pull
+            flights, _ = read_flights(args)
+        except HostError as exc:
+            return _unavailable("pull", args, exc)
     notes: list[str] = []
     # --px4-log alone pulls only the logs it names (and the flights they end in).
     flight_selection = any(getattr(args, name, None) for name in ("latest", "name", "all", "since"))
     chosen = selected_flights(args, flights, notes) if flight_selection or not selectors else []
-    findings = [Finding("III_FLIGHT_DATA_NOT_PULLED", note, severity="warning") for note in notes]
+    findings = cut_findings + [Finding("III_FLIGHT_DATA_NOT_PULLED", note, severity="warning") for note in notes]
     progress = Progress(getattr(args, "_iii_progress_stream", None), clock=clock)
 
     # 1. PX4's logs onto the runtime host (the daemon), then the copy.
@@ -2388,6 +2422,88 @@ def clear(args: argparse.Namespace) -> CommandResult:
                    payload={"deleted": deleted, "refused": [list(r) for r in refused]})
 
 
+def cut(args: argparse.Namespace) -> CommandResult:
+    """``iii flight-data cut [--note]``: close the open flight cleanly and open the next.
+
+    For a battery swap or before switching the aircraft off: the bag is split
+    and its metadata written, PX4's logs listed, the journal and the
+    operator's commands copied, so the record is complete (not cut off).
+    Refused while PX4 reports the aircraft armed or in the air, or a mission
+    or custom operation is active.
+    """
+    note = getattr(args, "note", None)
+    try:
+        reply = _api(args).flight_data_cut(note)
+    except (RuntimeApiError, OSError, ValueError) as exc:
+        return _result(Outcome.FAILED, "III_FLIGHT_DATA_CUT_UNAVAILABLE",
+                       f"The flight cut could not be requested on {flight_data.where(args)}.", action="cut",
+                       args=args, findings=(Finding("III_FLIGHT_DATA_CUT_UNAVAILABLE", str(exc)),),
+                       next_actions=(NextAction(("iii", "flight-data", "status"), "Check the flight data state."),))
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        detail = str((reply or {}).get("error") if isinstance(reply, dict) else reply)
+        return _result(Outcome.REJECTED, str((reply or {}).get("code") or "FLIGHT_CUT_REFUSED"),
+                       f"The flight was not cut: {detail}.", action="cut", args=args,
+                       findings=(Finding("III_FLIGHT_DATA_CUT_REFUSED", detail),),
+                       next_actions=(NextAction(("iii", "flight-data", "status"), "See the open flight."),))
+    result = reply.get("result") or {}
+    closed, opened = result.get("closed"), result.get("opened")
+    lines = [f"Flight {closed} closed" + (f"; flight {opened} is open." if opened else ".")]
+    if result.get("note"):
+        lines.append(str(result["note"]))
+    if result.get("bags_needing_reindex"):
+        lines.append(f"Its bag metadata is still being written ({', '.join(result['bags_needing_reindex'])}).")
+    return _result(Outcome.SUCCESS, "III_FLIGHT_DATA_CUT", f"Flight {closed} closed cleanly.", action="cut",
+                   args=args, display="\n".join(lines),
+                   next_actions=(NextAction(("iii", "flight-data", "pull", "--latest"), "Pull it."),),
+                   payload={"closed": closed, "opened": opened})
+
+
+def _ask(args: argparse.Namespace, question: str) -> bool | None:
+    """A yes/no from the operator at a terminal; None when nobody can answer."""
+    answer = getattr(args, "_iii_answer", None)  # tests
+    if answer is not None:
+        return bool(answer)
+    stream = sys.stdin
+    if getattr(args, "output", "human") == "json" or getattr(args, "non_interactive", False) \
+            or not bool(getattr(stream, "isatty", lambda: False)()):
+        return None
+    sys.stderr.write(f"{question} [y/N] ")
+    sys.stderr.flush()
+    return stream.readline().strip().lower() in ("y", "yes")
+
+
+def offer_cut(args: argparse.Namespace, flights: Sequence[Flight], findings: list[Finding]) -> bool:
+    """``pull --latest`` while the newest flight is open with a takeoff: cut it first (asked, or --cut).
+
+    True when it was cut (the flights must be read again).
+    """
+    if not getattr(args, "latest", False) or getattr(args, "no_cut", False):
+        return False
+    open_flights = [f for f in flights if f.open and not f.pseudo]
+    if not open_flights or open_flights[-1].takeoffs <= 0:
+        return False
+    newest = open_flights[-1]
+    wanted = True if getattr(args, "cut", False) else _ask(
+        args, f"The newest flight {newest.id} ({_plural(newest.takeoffs, 'takeoff')}) is still open. "
+              "Cut it now and pull it?")
+    if not wanted:
+        findings.append(Finding("III_FLIGHT_DATA_OPEN_FLIGHT",
+                                f"the newest flight {newest.id} is still open ({_plural(newest.takeoffs, 'takeoff')}): "
+                                "it is pulled once it has closed; 'iii flight-data cut' or 'pull --latest --cut' "
+                                "closes it now", severity="warning"))
+        return False
+    try:
+        reply = _api(args).flight_data_cut("iii flight-data pull --latest")
+    except (RuntimeApiError, OSError, ValueError) as exc:
+        reply = {"ok": False, "error": str(exc)}
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        detail = str((reply or {}).get("error") if isinstance(reply, dict) else reply)
+        findings.append(Finding("III_FLIGHT_DATA_CUT_REFUSED", f"the open flight {newest.id} was not cut: {detail}",
+                                severity="warning"))
+        return False
+    return True
+
+
 def initialize(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="flight_data_action", required=True)
 
@@ -2424,6 +2540,12 @@ def initialize(parser: argparse.ArgumentParser) -> None:
                              help="every closed flight, flown or not (the end of the day)")
     window(pull_parser)
     pull_parser.add_argument("--repull", action="store_true", help="copy selected flights again even if here")
+    cutting = pull_parser.add_mutually_exclusive_group()
+    cutting.add_argument("--cut", action="store_true",
+                         help="with --latest: cut the newest flight first when it is still open with a takeoff "
+                              "(without asking; for scripts)")
+    cutting.add_argument("--no-cut", action="store_true",
+                         help="with --latest: never cut the open flight (and do not ask)")
     pull_parser.add_argument("--skip-px4-download", action="store_true",
                              help="copy without downloading PX4 logs still on PX4 first (e.g. while flying)")
     pull_parser.add_argument(
@@ -2456,6 +2578,12 @@ def initialize(parser: argparse.ArgumentParser) -> None:
     px4_logs_parser.add_argument("--limit", type=int, default=PX4_LOGS_SHOWN,
                                  help=f"the newest this many (default: {PX4_LOGS_SHOWN}; 0: every one)")
     mirror(px4_logs_parser)
+
+    cut_parser = subparsers.add_parser(
+        "cut", help="close the open flight cleanly and open the next (before a battery swap or switching the "
+                    "aircraft off): bag finalized, PX4 logs listed, events copied; refused while armed")
+    cut_parser.set_defaults(func=cut, _iii_mutating=False)
+    cut_parser.add_argument("--note", help="why (into the closed flight's timeline)")
 
     clear_parser = subparsers.add_parser(
         "clear", help="delete closed flights on the host (or a selection), after a confirmation naming any not here")
