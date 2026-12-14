@@ -1197,3 +1197,88 @@ def test_a_cancelled_mission_start_is_an_instant():
                            "elapsed_s": 0.6, "px4_nav_state": 2, "px4_mode": "Position"})
     assert note == ("mission", "start of reach-charge-leave-experimental cancelled: PX4 left the mission mode "
                                "after 0.6 s of the hold (now Position); no mission started")
+
+
+# -- the operator's cut, power-off and clock offsets ---------------------------------------
+
+
+class _CutApi(_Api):
+    def __init__(self, cut_reply=None, after=None, **kwargs):
+        super().__init__(**kwargs)
+        self.cuts = []
+        self.cut_reply = cut_reply or {"ok": True, "result": {"closed": OPEN_FLOWN.id, "opened": "2026-12-02_14-00-00Z"}}
+        self.after = after
+
+    def flight_data_cut(self, note=None):
+        self.cuts.append(note)
+        return self.cut_reply
+
+
+OPEN_FLOWN = _flight("2026-12-02_13-00-00Z", flown=True, ended=False, open_=True, px4=())
+
+
+def test_cut_asks_the_daemon_and_reports_both_flights(monkeypatch, tmp_path):
+    api = _CutApi()
+    monkeypatch.setattr(fdc, "_api", lambda args: api)
+    result = fdc.cut(_args(tmp_path, note="battery swap"))
+    assert api.cuts == ["battery swap"]
+    assert result.outcome is Outcome.SUCCESS and result.payload["closed"] == OPEN_FLOWN.id
+    assert "flight 2026-12-02_14-00-00Z is open" in result.payload["display"]
+    refused = _CutApi({"ok": False, "code": "FLIGHT_CUT_REFUSED", "error": "the aircraft is armed: disarm first"})
+    monkeypatch.setattr(fdc, "_api", lambda args: refused)
+    result = fdc.cut(_args(tmp_path))
+    assert result.outcome is Outcome.REJECTED and result.code == "FLIGHT_CUT_REFUSED"
+    assert "armed" in result.summary
+
+
+def test_pull_latest_cuts_the_open_flown_flight_when_asked(monkeypatch, tmp_path):
+    closed = _flight(OPEN_FLOWN.id)
+    reads = [[EARLY, OPEN_FLOWN], [EARLY, closed]]
+    api = _CutApi()
+    _fake_host(monkeypatch, [], api)
+    monkeypatch.setattr(fdc, "read_flights", lambda args: (reads.pop(0) if len(reads) > 1 else reads[0], NOW))
+    fdc.pull(_args(tmp_path, latest=True, cut=True), sleep=lambda s: None)
+    assert api.cuts == ["iii flight-data pull --latest"]
+    # The operator at a terminal says no: nothing is cut, the open flight is named.
+    api = _CutApi()
+    _fake_host(monkeypatch, [EARLY, OPEN_FLOWN], api)
+    result = fdc.pull(_args(tmp_path, latest=True, _iii_answer=False), sleep=lambda s: None)
+    assert api.cuts == [] and any(f.code == "III_FLIGHT_DATA_OPEN_FLIGHT" for f in result.findings)
+    # A script (no terminal, no --cut) is never asked; --no-cut never cuts.
+    result = fdc.pull(_args(tmp_path, latest=True), sleep=lambda s: None)
+    assert api.cuts == [] and any(f.code == "III_FLIGHT_DATA_OPEN_FLIGHT" for f in result.findings)
+    fdc.pull(_args(tmp_path, latest=True, no_cut=True, _iii_answer=True), sleep=lambda s: None)
+    assert api.cuts == []
+    # A not flown open flight needs no cut for --latest.
+    _fake_host(monkeypatch, [EARLY, OPEN], api)
+    fdc.pull(_args(tmp_path, latest=True, cut=True), sleep=lambda s: None)
+    assert api.cuts == []
+
+
+def test_a_not_flown_flight_ended_by_power_off_is_ok_and_a_repaired_cut_off_still_warns(tmp_path):
+    flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z", cut_off=True)
+    here = tmp_path / flight.path
+    power_off = Flight(path=flight.path, open=False, files=flight.files, size=flight.size, partial=False,
+                       meta={**flight.meta, "cut_off_kind": "ended_by_power_off", "takeoffs": 0, "flown": False})
+    assert power_off.state == "ended by power-off"
+    ok, text = fdc.rosbag_report(power_off, here, None)
+    assert ok and "ended by power-off" in text, text
+    repaired = Flight(path=flight.path, open=False, files=flight.files, size=flight.size, partial=False,
+                      meta={**flight.meta, "cut_off_kind": "cut_off", "cut_off_repaired": True})
+    assert repaired.state == "cut off (repaired)"
+    ok, text = fdc.rosbag_report(repaired, here, None)
+    assert not ok and "cut off (repaired)" in text
+
+
+def test_a_bag_recorded_before_a_clock_step_is_placed_by_its_offset(tmp_path):
+    flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z")
+    here = tmp_path / flight.path
+    # The recording split at the step: rosbag on the stale clock (60 days behind), rosbag_2 after it.
+    stale = 60 * 86400.0
+    (here / "rosbag").rename(here / "rosbag_2")
+    _bag(here / "rosbag", start_s=parse_start(flight) + 1 - stale, duration_s=30, topics=["/tf"])
+    meta = {**flight.meta, "clock_corrected_seconds": stale, "rosbag": {"clock_offsets": {"rosbag": stale}}}
+    stepped = Flight(path=flight.path, open=False, files=flight.files, size=flight.size, partial=False, meta=meta)
+    ok, text = fdc.rosbag_report(stepped, here, None)
+    assert ok, text
+    assert "re-dated by its clock offset" in text and "restarted" not in text
