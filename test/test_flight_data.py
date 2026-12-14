@@ -832,7 +832,8 @@ def test_the_open_flight_is_judged_on_what_exists_so_far(tmp_path):
     assert ok and "rosbag recording: the open flight" in text, text
     ok, text = fdc.logs_report(here, open_flight=True)
     assert ok and "journal copied when the flight closes" in text, text
-    # Closed, the same record is incomplete.
+    # Closed, the same record is incomplete (no journal copy ran: no journal folder).
+    (here / "logs" / "journal").rmdir()
     ok, text = fdc.rosbag_report(closed, here, None)
     assert not ok and "rosbag has no readable metadata.yaml" in text
     ok, text = fdc.logs_report(here)
@@ -1275,3 +1276,16 @@ def test_a_bag_recorded_before_a_clock_step_is_placed_by_its_offset(tmp_path):
     ok, text = fdc.rosbag_report(stepped, here, None)
     assert ok, text
     assert "re-dated by its clock offset" in text and "restarted" not in text
+
+
+def test_a_quiet_journal_is_no_missing_copy(tmp_path):
+    """A short flight (an operator cut seconds after the previous) whose services logged nothing."""
+    flight = _complete_flight(tmp_path, "2026-12-02_10-00-00Z")
+    here = tmp_path / flight.path
+    for path in (here / "logs" / "journal").iterdir():
+        path.unlink()
+    ok, text = fdc.logs_report(here)
+    assert ok and "the services logged nothing" in text, text
+    (here / "logs" / "journal").rmdir()
+    ok, text = fdc.logs_report(here)
+    assert not ok and "no journal copy" in text
